@@ -32,14 +32,6 @@ const (
 	// hex-bearing JSON-ish fields rather than raw consensus bytes, so the wire
 	// form is a multiple of the canonical size rather than equal to it.
 	blockOverhead = 4
-
-	// chainCap bounds the whole-chain fallback (MsgChain). It is the one
-	// message with no natural limit — it serializes every block this node has —
-	// so the cap is what makes it bounded at all. A chain too large to fit was
-	// already unsendable (writeMsg refuses a payload over maxFrame); this makes
-	// the limit explicit and lets the RECEIVER stop believing an arbitrary
-	// length. Ranging MsgGetChain so it needs no such cap is ROADMAP §2.
-	chainCap = maxFrame
 )
 
 // maxPayloadFor is the largest payload a message of this type may carry.
@@ -54,8 +46,6 @@ const (
 // an unbounded allocation.
 func maxPayloadFor(t MsgType) int {
 	switch t {
-	case MsgChain:
-		return chainCap
 	case MsgBlocks:
 		return maxBlocksBatch * core.MaxBlockBytes * blockOverhead
 	case MsgBlock, MsgCmpctBlock, MsgBlockTxn:

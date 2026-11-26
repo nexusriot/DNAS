@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -65,7 +66,7 @@ const storeRecordV6 byte = 0x06
 // these transactions.
 func recordVersionFor(txs []Transaction) byte {
 	for _, t := range txs {
-		if t.Script != nil || t.Name != nil || (t.Issue != nil && t.Issue.Metadata != "") {
+		if t.Script != nil || t.Name != nil || (t.Issue != nil && len(t.Issue.Metadata) > 0) {
 			return storeRecordV6
 		}
 	}
@@ -110,6 +111,28 @@ func (s *sbuf) str(v string) {
 	s.byte(fieldText)
 	s.u32(uint32(len(v)))
 	s.b = append(s.b, v...)
+}
+
+// hexb writes a byte field. A non-empty one is stored as raw bytes (fieldHex)
+// and an empty one as zero-length text, which are exactly the bytes the string
+// form wrote for the same value — so a record is identical to what an earlier
+// build produced, and an older peer reads it unchanged.
+func (s *sbuf) hexb(v HexBytes) {
+	if len(v) == 0 {
+		s.byte(fieldText)
+		s.u32(0)
+		return
+	}
+	s.byte(fieldHex)
+	s.u32(uint32(len(v)))
+	s.b = append(s.b, v...)
+}
+
+func (s *sbuf) hexbs(vs []HexBytes) {
+	s.u32(uint32(len(vs)))
+	for _, v := range vs {
+		s.hexb(v)
+	}
 }
 
 func (s *sbuf) strs(vs []string) {
@@ -203,6 +226,59 @@ func (r *srdr) str() string {
 		r.fail("unknown store field kind %#x", kind)
 		return ""
 	}
+}
+
+// hexb reads a byte field. The bytes are COPIED out of the record: a field that
+// aliased its record would keep the whole buffer alive for as long as one key
+// was, which is exactly the memory a byte representation is meant to save.
+//
+// An older record stored a non-hex or uppercase value as text; it is decoded
+// here if it is hex at all, and refused if it is not, since a transaction with
+// a malformed key was never valid.
+func (r *srdr) hexb() HexBytes {
+	kind := r.byte()
+	n := int(r.u32())
+	if n > maxStoredBlockBytes {
+		r.fail("store record field claims %d bytes", n)
+		return nil
+	}
+	raw := r.take(n)
+	if raw == nil || n == 0 {
+		return nil
+	}
+	switch kind {
+	case fieldHex:
+		return append(HexBytes(nil), raw...)
+	case fieldText:
+		dec, err := hex.DecodeString(string(raw))
+		if err != nil {
+			r.fail("store record holds a non-hex value in a byte field: %v", err)
+			return nil
+		}
+		return HexBytes(dec)
+	default:
+		r.fail("unknown store field kind %#x", kind)
+		return nil
+	}
+}
+
+func (r *srdr) hexbs() []HexBytes {
+	n := int(r.u32())
+	if n > MaxBlockTxs*MaxMultisigKeysGuess {
+		r.fail("store record string list claims %d entries", n)
+		return nil
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]HexBytes, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, r.hexb())
+		if r.err != nil {
+			return nil
+		}
+	}
+	return out
 }
 
 func (r *srdr) strs() []string {
@@ -324,7 +400,7 @@ func encodeTxV2(s *sbuf, t Transaction, version byte) {
 		s.str(t.Issue.Ticker)
 		s.u64(t.Issue.Supply)
 		if version >= storeRecordV6 {
-			s.str(t.Issue.Metadata)
+			s.hexb(t.Issue.Metadata)
 		}
 	}
 	if version >= storeRecordV4 {
@@ -337,41 +413,41 @@ func encodeTxV2(s *sbuf, t Transaction, version byte) {
 		}
 	}
 
-	s.str(t.PubKey)
-	s.str(t.Signature)
+	s.hexb(t.PubKey)
+	s.hexb(t.Signature)
 
 	s.optional(t.Multisig != nil)
 	if t.Multisig != nil {
 		s.u32(uint32(t.Multisig.Threshold))
-		s.strs(t.Multisig.PubKeys)
+		s.hexbs(t.Multisig.PubKeys)
 	}
-	s.strs(t.Signatures)
+	s.hexbs(t.Signatures)
 
 	s.optional(t.HTLC != nil)
 	if t.HTLC != nil {
-		s.str(t.HTLC.Hash)
-		s.str(t.HTLC.Recipient)
-		s.str(t.HTLC.Sender)
+		s.hexb(t.HTLC.Hash)
+		s.hexb(t.HTLC.Recipient)
+		s.hexb(t.HTLC.Sender)
 		s.u64(t.HTLC.Timeout)
 	}
-	s.str(t.Preimage)
+	s.hexb(t.Preimage)
 
 	s.optional(t.Vault != nil)
 	if t.Vault != nil {
-		s.str(t.Vault.Hot)
-		s.str(t.Vault.Cold)
+		s.hexb(t.Vault.Hot)
+		s.hexb(t.Vault.Cold)
 		s.u64(t.Vault.Unlock)
 	}
 
 	s.str(t.FeePayer)
-	s.str(t.FeePayerPubKey)
-	s.str(t.FeePayerSig)
+	s.hexb(t.FeePayerPubKey)
+	s.hexb(t.FeePayerSig)
 
 	if version >= storeRecordV6 {
 		s.optional(t.Script != nil)
 		if t.Script != nil {
-			s.str(t.Script.Script)
-			s.strs(t.Script.Args)
+			s.hexb(t.Script.Script)
+			s.hexbs(t.Script.Args)
 		}
 		s.optional(t.Name != nil)
 		if t.Name != nil {
@@ -508,40 +584,40 @@ func decodeTxV2(r *srdr, version byte) Transaction {
 	if r.optional() {
 		t.Issue = &AssetIssue{Ticker: r.str(), Supply: r.u64()}
 		if version >= storeRecordV6 {
-			t.Issue.Metadata = r.str()
+			t.Issue.Metadata = r.hexb()
 		}
 	}
 	if version >= storeRecordV4 && r.optional() {
 		t.AssetOp = &AssetOp{Op: r.str(), Amount: r.u64(), Ticker: r.str(), IssueNonce: r.u64()}
 	}
 
-	t.PubKey = r.str()
-	t.Signature = r.str()
+	t.PubKey = r.hexb()
+	t.Signature = r.hexb()
 
 	if r.optional() {
 		threshold := int(r.u32())
-		t.Multisig = &MultisigScript{Threshold: threshold, PubKeys: r.strs()}
+		t.Multisig = &MultisigScript{Threshold: threshold, PubKeys: r.hexbs()}
 	}
-	t.Signatures = r.strs()
+	t.Signatures = r.hexbs()
 
 	if r.optional() {
 		t.HTLC = &HTLCScript{
-			Hash: r.str(), Recipient: r.str(), Sender: r.str(), Timeout: r.u64(),
+			Hash: r.hexb(), Recipient: r.hexb(), Sender: r.hexb(), Timeout: r.u64(),
 		}
 	}
-	t.Preimage = r.str()
+	t.Preimage = r.hexb()
 
 	if r.optional() {
-		t.Vault = &VaultScript{Hot: r.str(), Cold: r.str(), Unlock: r.u64()}
+		t.Vault = &VaultScript{Hot: r.hexb(), Cold: r.hexb(), Unlock: r.u64()}
 	}
 
 	t.FeePayer = r.str()
-	t.FeePayerPubKey = r.str()
-	t.FeePayerSig = r.str()
+	t.FeePayerPubKey = r.hexb()
+	t.FeePayerSig = r.hexb()
 
 	if version >= storeRecordV6 {
 		if r.optional() {
-			t.Script = &ScriptAuth{Script: r.str(), Args: r.strs()}
+			t.Script = &ScriptAuth{Script: r.hexb(), Args: r.hexbs()}
 		}
 		if r.optional() {
 			t.Name = &NameOp{Op: r.str(), Name: r.str(), Target: r.str(), Periods: r.u32()}

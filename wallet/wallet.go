@@ -96,27 +96,39 @@ const MaxMultisigKeys = 16
 // the address is independent of ordering; the same format/checksum as a normal
 // address is used, so it validates and spends like any other address.
 func MultisigAddress(threshold int, pubKeysHex []string) (string, error) {
-	if len(pubKeysHex) > MaxMultisigKeys {
-		return "", fmt.Errorf("at most %d multisig members are allowed, got %d", MaxMultisigKeys, len(pubKeysHex))
-	}
-	if threshold < 1 || threshold > len(pubKeysHex) {
-		return "", errors.New("threshold must be between 1 and the number of keys")
-	}
-	sorted := append([]string(nil), pubKeysHex...)
-	sort.Strings(sorted)
-	h := sha256.New()
-	h.Write([]byte("dnas-multisig"))
-	h.Write([]byte{byte(threshold)}) // unambiguous: threshold <= N <= MaxMultisigKeys
-	seen := map[string]bool{}
-	for _, pk := range sorted {
+	keys := make([][]byte, 0, len(pubKeysHex))
+	for _, pk := range pubKeysHex {
 		raw, err := hex.DecodeString(pk)
 		if err != nil || len(raw) != ed25519.PublicKeySize {
 			return "", errors.New("bad member public key")
 		}
-		if seen[pk] {
+		keys = append(keys, raw)
+	}
+	return MultisigAddressRaw(threshold, keys)
+}
+
+// MultisigAddressRaw is MultisigAddress over raw 32-byte public keys. The keys
+// are sorted by their bytes, which for lowercase hex is the order the text
+// form sorted in, so the two spellings of one script derive one address.
+func MultisigAddressRaw(threshold int, keys [][]byte) (string, error) {
+	if len(keys) > MaxMultisigKeys {
+		return "", fmt.Errorf("at most %d multisig members are allowed, got %d", MaxMultisigKeys, len(keys))
+	}
+	if threshold < 1 || threshold > len(keys) {
+		return "", errors.New("threshold must be between 1 and the number of keys")
+	}
+	sorted := append([][]byte(nil), keys...)
+	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i], sorted[j]) < 0 })
+	h := sha256.New()
+	h.Write([]byte("dnas-multisig"))
+	h.Write([]byte{byte(threshold)}) // unambiguous: threshold <= N <= MaxMultisigKeys
+	for i, raw := range sorted {
+		if len(raw) != ed25519.PublicKeySize {
+			return "", errors.New("bad member public key")
+		}
+		if i > 0 && bytes.Equal(raw, sorted[i-1]) {
 			return "", errors.New("duplicate member public key")
 		}
-		seen[pk] = true
 		h.Write(raw)
 	}
 	body := h.Sum(nil)[:20]
@@ -175,6 +187,11 @@ func AddressFromPubKeyHex(pubHex string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return AddressFromPubKeyRaw(pub)
+}
+
+// AddressFromPubKeyRaw derives the address from a raw 32-byte public key.
+func AddressFromPubKeyRaw(pub []byte) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", errors.New("bad public key length")
 	}
@@ -184,15 +201,31 @@ func AddressFromPubKeyHex(pubHex string) (string, error) {
 // Verify reports whether sigHex is a valid signature of msg by pubHex.
 func Verify(pubHex, sigHex string, msg []byte) bool {
 	pub, err := hex.DecodeString(pubHex)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
+	if err != nil {
 		return false
 	}
 	sig, err := hex.DecodeString(sigHex)
-	if err != nil || len(sig) != ed25519.SignatureSize {
+	if err != nil {
+		return false
+	}
+	return VerifyRaw(pub, sig, msg)
+}
+
+// VerifyRaw reports whether sig is a valid signature of msg by pub, both raw.
+// It is what consensus calls: a transaction carries its keys and signatures as
+// bytes, so verifying one costs no hex decoding.
+func VerifyRaw(pub, sig, msg []byte) bool {
+	if len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
 		return false
 	}
 	return ed25519.Verify(ed25519.PublicKey(pub), msg, sig)
 }
+
+// SignRaw signs msg and returns the raw 64-byte signature.
+func (w *Wallet) SignRaw(msg []byte) []byte { return ed25519.Sign(w.priv, msg) }
+
+// PublicKey returns the raw 32-byte public key.
+func (w *Wallet) PublicKey() []byte { return append([]byte(nil), w.pub...) }
 
 type walletFile struct {
 	Seed    string `json:"seed"`    // hex of the 32-byte Ed25519 seed
@@ -402,6 +435,11 @@ func ScriptAddress(scriptHex string) (string, error) {
 	if err != nil {
 		return "", errors.New("script is not hex")
 	}
+	return ScriptAddressRaw(raw)
+}
+
+// ScriptAddressRaw is ScriptAddress over the predicate's raw bytes.
+func ScriptAddressRaw(raw []byte) (string, error) {
 	if len(raw) == 0 {
 		return "", errors.New("empty script")
 	}

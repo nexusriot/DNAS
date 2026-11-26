@@ -120,7 +120,7 @@ func TestSingleOutputEncodingUnchanged(t *testing.T) {
 	if withOutputs.Hash() == tx.Hash() {
 		t.Error("outputs are not committed by the txid")
 	}
-	if wallet.Verify(tx.PubKey, tx.Signature, withOutputs.signingBytes()) {
+	if wallet.VerifyRaw(tx.PubKey, tx.Signature, withOutputs.signingBytes()) {
 		t.Error("a signature over the single-output form also covers a multi-output one")
 	}
 }

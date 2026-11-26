@@ -176,7 +176,7 @@ version:
 
 ## clean: remove build artifacts
 clean:
-	rm -rf bin dist dnas dnas-tui dnas-race tui/tui
+	rm -rf bin dist dnas dnas-tui dnas-race tui/tui tui/dnas-tui
 	rm -f api/wasmdist/dnas.wasm api/wasmdist/wasm_exec.js
 
 ## help: list targets

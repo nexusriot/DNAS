@@ -48,7 +48,7 @@ func TestAssetHTLCClaim(t *testing.T) {
 
 	claim := Transaction{From: htlcAddr, To: recipient.Address(), Amount: 500, Fee: testFee, Nonce: 0,
 		AssetID: assetID,
-		HTLC:    &HTLCScript{Hash: hashHex, Recipient: recipient.PublicKeyHex(), Sender: issuer.PublicKeyHex(), Timeout: 1000}}
+		HTLC:    &HTLCScript{Hash: MustHex(hashHex), Recipient: recipient.PublicKey(), Sender: issuer.PublicKey(), Timeout: 1000}}
 	claim.SignHTLCClaim(recipient, preimage)
 	if err := bc.AddBlock(mineOn(t, bc, issuer.Address(), []Transaction{claim})); err != nil {
 		t.Fatalf("asset htlc claim rejected: %v", err)
@@ -90,7 +90,7 @@ func TestAssetHTLCRefund(t *testing.T) {
 
 	refund := Transaction{From: htlcAddr, To: issuer.Address(), Amount: 100, Fee: testFee, Nonce: 0,
 		AssetID: assetID,
-		HTLC:    &HTLCScript{Hash: hashHex, Recipient: recipient.PublicKeyHex(), Sender: issuer.PublicKeyHex(), Timeout: timeout}}
+		HTLC:    &HTLCScript{Hash: MustHex(hashHex), Recipient: recipient.PublicKey(), Sender: issuer.PublicKey(), Timeout: timeout}}
 	refund.SignHTLCRefund(issuer)
 
 	// Too early: the refund branch is not open yet.

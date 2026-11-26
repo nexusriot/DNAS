@@ -92,7 +92,12 @@ func (bc *Blockchain) Stats(window int) ChainStats {
 	if window > n {
 		window = n
 	}
-	blocks := bc.blocks[n-window:]
+	// A window reaching below the resident bodies reads the cold ones back from
+	// the log (offload.go) rather than counting them as empty.
+	blocks := make([]Block, window)
+	for j := range blocks {
+		blocks[j] = bc.bodyLocked(uint64(n - window + j))
+	}
 	st := ChainStats{
 		Window:         len(blocks),
 		FromHeight:     blocks[0].Index,
@@ -261,7 +266,7 @@ func (bc *Blockchain) Series(from uint64, limit int) []ChainPoint {
 	}
 	out := make([]ChainPoint, 0, end-int(from))
 	for i := int(from); i < end; i++ {
-		b := bc.blocks[i]
+		b := bc.bodyLocked(uint64(i))
 		p := ChainPoint{
 			Height:     b.Index,
 			Timestamp:  b.Timestamp,

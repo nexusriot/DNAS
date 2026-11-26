@@ -139,8 +139,20 @@ sections matter most for "toy → real".
   to serve the same bytes over the wire. A failure is reported without
   withholding the balances, which do not depend on it. The prefix below the
   snapshot is still only as good as the agreement of the sources asked — no
-  checkpoint commits to it — and because `fastsync` keeps its chain in memory,
-  the adopted headers are not yet persisted for a node to serve.
+  checkpoint commits to it. The adopted headers are checked and then discarded
+  even with `fastsync -db`, so a node running on the persisted store serves
+  filters only from just above its snapshot; storing them is what is left.
+- ~~**`[S/M]` Persist what `dnas fastsync` builds.**~~ **Done.** `fastsync`
+  verified a snapshot, validated the blocks above it, printed the balances and
+  discarded all of it — while a pruning node's compacted store already had
+  exactly the right shape. `dnas fastsync -db PATH` now writes that store
+  (`core.CreateFromSnapshot`, [core/snapshotstore.go](core/snapshotstore.go)):
+  header-only records below the snapshot, the recent bodies the next block needs
+  to validate as every full node does, the verified state in the sidecar, then
+  every body above it as it is validated, so `dnas node -db PATH` opens it
+  through the ordinary pruned-store path. The order is a compaction's (sidecar
+  durable first, staged log renamed in last), a path that already holds a chain
+  is refused, and a run cut short leaves a valid, shorter store.
 - **`[L]` A second implementation.** *The golden-vector half is done.*
   [core/testdata/consensus_vectors.json](core/testdata/consensus_vectors.json) is a
   language-neutral corpus — 24 transactions across all three networks with their
@@ -231,6 +243,54 @@ sections matter most for "toy → real".
   that is 3 minutes, which passes the "not meaningless" bar but is far below
   Bitcoin's 100 blocks. Raising it slows every test and demo that mines then
   spends, so it wants its own decision rather than being folded in here.
+- ~~**`[M]` Bytes instead of hex in `Transaction`.**~~ **Done.** Every key,
+  signature, preimage and script — and the scripts inside `MultisigScript`,
+  `HTLCScript`, `VaultScript`, `ScriptAuth` and `AssetIssue` — was a hex string,
+  which is what JSON wants and the worst thing for everything else: 64 bytes of
+  memory and a string header per 32-byte key, two hex decodes per signature
+  check, and every binary encoder guessing per field whether a string was "really"
+  hex. They are now `core.HexBytes` ([core/hexbytes.go](core/hexbytes.go)), a
+  `[]byte` that is lowercase hex *text* in JSON and raw bytes everywhere else.
+
+  What it must not change, and does not: the JSON surface (the API, the CLI
+  files, the explorer, the TUI and the GUI read and write what they always did)
+  and the consensus encoding, which still hashes the hex TEXT of these fields, so
+  every txid, fee-bearing size and signing preimage is byte-for-byte what it was
+  (the golden vectors pass untouched). The store and wire records already wrote
+  these fields as raw bytes, so no record version moved; the saving is resident
+  memory and decode work, not wire size.
+
+  Two consequences, written down rather than discovered. Hashing the raw bytes
+  would be cleaner and would fork every chain, so the consensus encoding keeps
+  its 2× expansion of these fields until someone is willing to make that a
+  flag-day upgrade. And hex is case-insensitive where bytes are not: upper-case
+  text now re-encodes lower-case, which makes a script witness unmalleable at
+  every height — `canonicalwitness` is now a no-op name kept so configuration
+  loads — and means a chain whose txids were computed over upper-case hex would
+  not replay unchanged.
+- ~~**`[L]` Keep block bodies off the heap.**~~ **Done, as `-offload N`.**
+  `Blockchain` held every block in a slice, so a long chain cost its whole size
+  in RAM. Pruning answers that by discarding bodies, which is wrong for a node
+  that must keep serving history. The log already holds every body and is already
+  indexed by height, so an offloading node keeps the last N in memory and reads
+  older ones back on demand ([core/offload.go](core/offload.go)) behind a small
+  LRU. Everything that serves a body goes through one accessor, so nothing
+  answers "empty" for a block it has; startup streams the log so the peak is the
+  window, not the chain; and it is exclusive with `-prune`, which would rewrite
+  the log to the header-only records a cold read depends on.
+
+  It also turned up a fault that was not new: `SnapshotAt` rolled state back
+  through the undo logs, and a pruned node had dropped some — rolling back through
+  a missing one changes nothing, so it returned the state of the wrong height
+  with no error. It now refuses (`ErrSnapshotTooOld`, `/snapshot` answers 410)
+  for pruning and offloading alike.
+
+  What remains resident is still O(chain), and is stated rather than hidden:
+  every header, one transaction-index entry per transaction, and with
+  `-addrindex` an 8-byte offset per posting. A cold read is a disk read plus a
+  decode, and the endpoints that walk many blocks read every cold block they
+  cover without the API limiter pricing that in. A tx index that lives on disk is
+  the next step if the resident size ever matters more than the lookup cost.
 
 ## 2. Networking hardening & reach
 
@@ -246,9 +306,9 @@ sections matter most for "toy → real".
   first, which is the mistake this repo has already made in three languages.
 
   The measured saving on a batch of 50 transactions is ~18%, which is less than
-  it sounds and is worth stating: the payload is still mostly hex strings,
-  because `Transaction` stores hashes and signatures as hex. Storing them as
-  bytes is the next increment and is a change to core's types, not to the wire.
+  it sounds and is worth stating: the payload was still mostly hex strings,
+  because `Transaction` stored hashes and signatures as hex. (The next item
+  down is that increment.)
 - ~~**`[M]` Compact block relay (BIP152).**~~ **Done.** A block was announced as a
   hash and pulled in full, so every peer downloaded every transaction twice —
   once into the mempool, once inside the block — at exactly the moment latency
@@ -315,9 +375,11 @@ sections matter most for "toy → real".
   into room rather than inherit the ceiling.
 
   The HTTP side was already bounded (`http.MaxBytesReader` on bodies, paging on
-  the bulk reads). What remains is `MsgGetChain`, which still serializes the
-  whole chain where a ranged request would do — throttled per peer, and now
-  capped, but still the one message with no natural size.
+  the bulk reads). The last message with no natural size is gone too:
+  `MsgGetChain`/`MsgChain` serialized a node's whole chain into one frame as the
+  fallback for a fork the ranged path had not resolved. A fork suffix longer
+  than one batch is now continued by range ([node/forksync.go](node/forksync.go)),
+  bounded in blocks and bytes, and no frame is allowed the 64 MiB ceiling.
 
 - ~~**`[M]` A peer-protocol light client.**~~ **Done.** Compact filters and the filter-header
   chain are now served over the WIRE as well as over HTTP
@@ -569,7 +631,7 @@ sections matter most for "toy → real".
   consensus codec: these records are local, never hashed and never sent to a
   peer.
 - ~~**`[S]` A Grafana dashboard for the Prometheus metrics.**~~ **Done, with the
-  half that was missing from the request.** `/metrics` now exports 63 series, and
+  half that was missing from the request.** `/metrics` now exports 63 series (67 since body offloading added four), and
   a dashboard with fifty series and no alerting is a dashboard nobody opens. So
   [scripts/monitoring/](scripts/monitoring/) ships both: a 27-panel dashboard and
   15 Prometheus alert rules, grouped by what has gone wrong. The rules are the

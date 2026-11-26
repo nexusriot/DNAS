@@ -89,10 +89,17 @@ func (l *addrLog) close() error {
 // back whole, and rebuilds it otherwise. A torn tail under a matching tip
 // fails the load and is rebuilt rather than served.
 func (l *addrLog) sync(blocks []Block) error {
-	if len(blocks) == 0 {
+	return l.syncAt(len(blocks), func(i int) Block { return blocks[i] })
+}
+
+// syncAt is sync over a chain addressed by height, so a node that keeps old
+// bodies in its log rather than in memory (offload.go) can rebuild the index
+// by reading them back one at a time instead of holding them all.
+func (l *addrLog) syncAt(n int, at func(int) Block) error {
+	if n == 0 {
 		return fmt.Errorf("address index: no blocks")
 	}
-	tip := blocks[len(blocks)-1]
+	tip := at(n - 1)
 	h, hash, err := l.readTip()
 	if err != nil {
 		return err
@@ -105,7 +112,7 @@ func (l *addrLog) sync(blocks []Block) error {
 			return nil
 		}
 	}
-	return l.rebuild(blocks)
+	return l.rebuildAt(n, at)
 }
 
 // loadIndexLocked walks the log once and records where each address's
@@ -131,6 +138,10 @@ func (l *addrLog) loadIndexLocked() error {
 }
 
 func (l *addrLog) rebuild(blocks []Block) error {
+	return l.rebuildAt(len(blocks), func(i int) Block { return blocks[i] })
+}
+
+func (l *addrLog) rebuildAt(n int, at func(int) Block) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.f.Truncate(0); err != nil {
@@ -141,12 +152,12 @@ func (l *addrLog) rebuild(blocks []Block) error {
 	}
 	l.size = addrLogHeader
 	l.offs = map[string][]int64{}
-	for _, b := range blocks {
-		if err := l.addBlockLocked(b); err != nil {
+	for i := 0; i < n; i++ {
+		if err := l.addBlockLocked(at(i)); err != nil {
 			return err
 		}
 	}
-	tip := blocks[len(blocks)-1]
+	tip := at(n - 1)
 	return l.writeHeaderLocked(tip.Index, tip.Hash)
 }
 

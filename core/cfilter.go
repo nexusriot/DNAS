@@ -200,10 +200,11 @@ func (bc *Blockchain) BlockFilterAt(height uint64) (BlockFilter, bool) {
 	// would tell a light client that its address is provably absent from a block
 	// this node simply cannot read (see prune.go). So a body-less height has no
 	// filter to offer, and says so.
-	if bc.blocks[height].IsPlaceholder() {
+	b := bc.bodyLocked(height)
+	if b.IsPlaceholder() {
 		return BlockFilter{}, false
 	}
-	return BuildBlockFilter(bc.blocks[height]), true
+	return BuildBlockFilter(b), true
 }
 
 // BlockFilters returns the compact filter for every block, in order.
@@ -211,7 +212,8 @@ func (bc *Blockchain) BlockFilters() []BlockFilter {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	out := make([]BlockFilter, 0, len(bc.blocks))
-	for _, b := range bc.blocks {
+	for i := range bc.blocks {
+		b := bc.bodyLocked(uint64(i))
 		if b.IsPlaceholder() {
 			continue // no body, so no filter: see BlockFilterAt
 		}
@@ -235,10 +237,11 @@ func (bc *Blockchain) BlockFiltersFrom(from uint64, max int) []BlockFilter {
 	}
 	out := make([]BlockFilter, 0, end-from)
 	for i := from; i < end; i++ {
-		if bc.blocks[i].IsPlaceholder() {
+		b := bc.bodyLocked(i)
+		if b.IsPlaceholder() {
 			continue // no body, so no filter: see BlockFilterAt
 		}
-		out = append(out, BuildBlockFilter(bc.blocks[i]))
+		out = append(out, BuildBlockFilter(b))
 	}
 	return out
 }

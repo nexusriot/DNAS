@@ -20,7 +20,11 @@ chain*.db
 *.db.trie
 *.db.compact
 wallet*.json
-w*.json
+# w1.json, w2.json ... — the throwaway key files the docs and demos create. Not
+# a bare w*.json: that would also hide any tracked file whose name merely starts
+# with a w (a workflow, a web manifest) in any directory. The repository root is
+# covered separately by /*.json below.
+w[0-9]*.json
 spvwallet*.json
 alice.json
 bob.json
@@ -72,8 +76,9 @@ settlement*.json
 # creating key files and half-signed transactions by name — m1.json, cold.json,
 # buyer.json, spend.json, sig.json, bundle.json and a couple of dozen more — and
 # enumerating them here goes stale the moment a new flow is documented. Nothing
-# legitimately tracked lives at the root as .json today (the only committed one
-# in the repo is .claude/launch.json, which this does not match). If that ever
+# legitimately tracked lives at the root as .json today (the committed ones are in
+# subdirectories: .claude/launch.json, core/testdata/consensus_vectors.json and
+# scripts/monitoring/grafana-dashboard.json, which this does not match). If that ever
 # changes, add a `!name.json` exception below rather than dropping the rule.
 /*.json
 

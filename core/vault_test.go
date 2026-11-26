@@ -21,7 +21,7 @@ func vaultSpend(t *testing.T, w *wallet.Wallet, hot, cold string, unlock uint64,
 		Amount: amount,
 		Fee:    fee,
 		Nonce:  nonce,
-		Vault:  &VaultScript{Hot: hot, Cold: cold, Unlock: unlock},
+		Vault:  &VaultScript{Hot: MustHex(hot), Cold: MustHex(cold), Unlock: unlock},
 	}
 	tx.SignVault(w)
 	return tx

@@ -290,6 +290,7 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		Store:          chain.StoreStats(),
 		PruneKeep:      chain.PruneKeep(),
 		PrunedBodies:   chain.PrunedCount(),
+		Offload:        chain.OffloadStats(),
 		FilterRoot:     tip.FilterRoot,
 		HistoryRoot:    tip.HistoryRoot,
 		TrieCache:      chain.TrieCacheSize(),
@@ -649,6 +650,15 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	ss := s.node.Chain().StoreStats()
 	gauge("dnas_store_bytes", "Size of the on-disk block store.", ss.Bytes)
 	gauge("dnas_store_bytes_saved", "Bytes reclaimed by store compaction since start.", ss.BytesSaved)
+
+	// Body offloading: how many bodies are resident, and how often a read had to
+	// go to the block log. Reads climbing while hits do not means the window is
+	// too small for the traffic this node serves.
+	off := s.node.Chain().OffloadStats()
+	gauge("dnas_offload_keep", "Recent block bodies held in memory (0 = offloading is off).", off.Keep)
+	counter("dnas_cold_reads_total", "Block bodies read back from the block log.", off.Reads)
+	counter("dnas_cold_cache_hits_total", "Cold-body reads served from the small decoded cache.", off.Hits)
+	counter("dnas_cold_read_errors_total", "Cold-body reads that failed or did not match their header.", off.Errors)
 
 	// Relay efficiency. Compact blocks and announcement-based transaction relay
 	// are both pure wins when they work and a silent extra round trip when they
@@ -1509,9 +1519,13 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		}
 		height = h
 	}
-	snap, ok := s.node.Chain().SnapshotAt(height)
-	if !ok {
-		writeErr(w, http.StatusNotFound, "no such height")
+	snap, err := s.node.Chain().SnapshotAtChecked(height)
+	if err != nil {
+		if errors.Is(err, core.ErrSnapshotTooOld) {
+			writeErr(w, http.StatusGone, err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)

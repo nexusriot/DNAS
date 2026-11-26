@@ -6,7 +6,7 @@ import "testing"
 // transit changes its hash, and a peer would reject what it was sent.
 func TestWireCodecRoundTrips(t *testing.T) {
 	tx := Transaction{From: "dnasfrom", To: "dnasto", Amount: 5 * Coin, Fee: 10,
-		Nonce: 3, Memo: "hello", PubKey: "aa", Signature: "bb"}
+		Nonce: 3, Memo: "hello", PubKey: MustHex("aa"), Signature: MustHex("bb")}
 	gotTx, err := DecodeTransaction(EncodeTransaction(tx))
 	if err != nil {
 		t.Fatalf("transaction: %v", err)
@@ -14,7 +14,7 @@ func TestWireCodecRoundTrips(t *testing.T) {
 	if gotTx.Hash() != tx.Hash() {
 		t.Fatalf("transaction hash changed in transit: %s -> %s", tx.Hash()[:12], gotTx.Hash()[:12])
 	}
-	if gotTx.Signature != tx.Signature || gotTx.PubKey != tx.PubKey {
+	if !gotTx.Signature.Equal(tx.Signature) || !gotTx.PubKey.Equal(tx.PubKey) {
 		t.Fatal("the signature did not survive: a peer could not verify this")
 	}
 

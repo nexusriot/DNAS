@@ -41,11 +41,11 @@ type AssetIssue struct {
 	//
 	// A non-empty Metadata makes the issuance NON-FUNGIBLE: supply is forced to
 	// 1 and no mint or burn may ever change it (see validateIssue).
-	Metadata string `json:"metadata,omitempty"`
+	Metadata HexBytes `json:"metadata,omitempty"`
 }
 
 // IsNonFungible reports whether this issuance creates a unique token.
-func (a *AssetIssue) IsNonFungible() bool { return a != nil && a.Metadata != "" }
+func (a *AssetIssue) IsNonFungible() bool { return a != nil && len(a.Metadata) > 0 }
 
 // MetadataHashLen is the hex length of the commitment a non-fungible issuance
 // carries: a sha256 digest. Fixing the length rather than accepting any string
@@ -101,7 +101,7 @@ func NonFungibleAssetID(issuer, ticker string, nonce uint64, metadata string) st
 // IssuedAssetID is the id an issuance creates, fungible or not.
 func IssuedAssetID(issuer string, nonce uint64, issue *AssetIssue) string {
 	if issue.IsNonFungible() {
-		return NonFungibleAssetID(issuer, issue.Ticker, nonce, issue.Metadata)
+		return NonFungibleAssetID(issuer, issue.Ticker, nonce, issue.Metadata.String())
 	}
 	return AssetID(issuer, issue.Ticker, nonce)
 }

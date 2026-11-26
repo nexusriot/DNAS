@@ -16,7 +16,14 @@ import (
 // accounts hash to that header's committed state root, seeds a chain from it, then
 // downloads and fully validates only the block bodies above the snapshot.
 //
-//	dnas fastsync -api URL [-peers a,b] [-netkey KEY] [-checkpoint HEIGHT:HASH] [-height N] [addr...]
+// With -db the verified result is WRITTEN to a block store instead of being
+// discarded: header-only records below the snapshot, the bodies a reopen needs
+// to validate the next block as every full node does, the verified state beside
+// them, and then every body above it as it is validated. `dnas node -db PATH`
+// opens that store through the ordinary pruned-store path and carries on from
+// the tip, so a node is bootstrapped by fast-sync once rather than on every run.
+//
+//	dnas fastsync -api URL [-db PATH] [-peers a,b] [-netkey KEY] [-checkpoint HEIGHT:HASH] [-height N] [addr...]
 func runFastSync(args []string) {
 	fs := flag.NewFlagSet("fastsync", flag.ExitOnError)
 	api := fs.String("api", "localhost:8080", "node HTTP API address")
@@ -24,6 +31,7 @@ func runFastSync(args []string) {
 	heightFlag := fs.Int("height", -1, "snapshot height (default: the server's latest safe height)")
 	peers := fs.String("peers", "", "comma-separated peer addresses ([<pubkey>@]host:port to pin an identity); each must report the same filter-header chain as the API node before it is installed")
 	netkey := fs.String("netkey", "", "pre-shared key for -peers (empty = the network default, which is open on mainnet)")
+	dbPath := fs.String("db", "", "write the fast-synced chain to this block store (must not already hold a chain); open it with `dnas node -db PATH`")
 	_ = fs.Parse(args)
 	base := ensureHTTP(*api)
 	// The genesis hash this verifies against is network-bound, so adopt the node's.
@@ -95,7 +103,17 @@ func runFastSync(args []string) {
 		}
 		recent = append(recent, b)
 	}
-	bc, err := core.NewFromSnapshotWithBodies(snap, headers[:snapHeight+1], recent)
+	var bc *core.Blockchain
+	if *dbPath != "" {
+		bc, err = core.CreateFromSnapshot(*dbPath, snap, headers[:snapHeight+1], recent)
+		if err == nil {
+			// Idempotent, and on every return path: the store is flushed and the
+			// file released whether this finishes, fails or is cut short.
+			defer bc.Close()
+		}
+	} else {
+		bc, err = core.NewFromSnapshotWithBodies(snap, headers[:snapHeight+1], recent)
+	}
 	if err != nil {
 		fmt.Println("seed from snapshot:", err)
 		return
@@ -121,6 +139,12 @@ func runFastSync(args []string) {
 		applied++
 	}
 	fmt.Printf("✓ applied %d block bodies above the snapshot; tip %d\n", applied, bc.Height())
+	if *dbPath != "" {
+		// The prefix on disk is valid at every height, so a run cut short above
+		// is not a corrupt store, just a shorter one a node will extend by syncing.
+		fmt.Printf("✓ persisted to %s (header-only below %d, bodies from %d); start a node on it with: dnas node -network %s -db %s\n",
+			*dbPath, snapHeight, core.SnapshotBodiesFrom(snapHeight), core.NetworkName(), *dbPath)
+	}
 	if bc.Work().Cmp(work) == 0 {
 		fmt.Printf("✓ reached the full chain's cumulative work (%s) without replaying blocks 1..%d\n", bc.Work(), snapHeight)
 	}
@@ -139,6 +163,11 @@ func runFastSync(args []string) {
 		fmt.Println("✓ filter headers from the API node link to every block body this node validated (one source; pass -peers to require agreement)")
 	} else {
 		fmt.Printf("✓ filter-header chain agrees across the API node and %d peer(s) and links to every validated body\n", len(peerList))
+	}
+
+	if *dbPath != "" {
+		fmt.Printf("  note: filter headers below the snapshot were checked but are not stored, so a node on %s serves filters only from height %d\n",
+			*dbPath, snapHeight+1)
 	}
 
 	// 7. Report any requested balances, now trustlessly reconstructed.

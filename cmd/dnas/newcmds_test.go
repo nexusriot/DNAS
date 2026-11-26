@@ -304,9 +304,9 @@ func TestBuildSponsoredTx(t *testing.T) {
 		t.Fatalf("unexpected transaction %+v", tx)
 	}
 	// Half-signed: the sender's signature is there, the sponsor's is not.
-	if tx.Signature == "" || tx.FeePayerSig != "" {
+	if len(tx.Signature) == 0 || len(tx.FeePayerSig) != 0 {
 		t.Fatalf("expected a sender-signed, sponsor-unsigned transaction, got sig=%q payersig=%q",
-			tx.Signature, tx.FeePayerSig)
+			tx.Signature.String(), tx.FeePayerSig.String())
 	}
 	if err := signAsSponsor(&tx, payer); err != nil {
 		t.Fatalf("counter-sign: %v", err)

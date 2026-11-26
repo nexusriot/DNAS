@@ -16,6 +16,66 @@ end-to-end run on a real host found in them.
 
 ### Added
 
+- **`dnas node -offload N`: block bodies off the heap.** Keeps the last N bodies
+  in memory and reads older ones back from the block log on demand
+  ([core/offload.go](core/offload.go)); every header and the transaction index
+  stay resident, history keeps being served (`/block`, `/proof`, `/tx`,
+  `/cfilter`, `/address/.../history`), and startup streams the log so the peak is
+  the window. Floor 132 (above the reorg depth, like `-prune`), exclusive with
+  `-prune`. `/info` carries an `offload` object and `/metrics` exports
+  `dnas_offload_keep`, `dnas_cold_reads_total`, `dnas_cold_cache_hits_total` and
+  `dnas_cold_read_errors_total`. `core.OpenWith(path, OpenOptions{StatePath, Offload})`.
+- **`dnas fastsync -db PATH` persists the result.** The verified snapshot, the
+  recent bodies the next block needs and every body above the snapshot are
+  written to a store that `dnas node -db PATH` opens directly
+  (`core.CreateFromSnapshot`). A path that already holds a chain is refused.
+- New e2e tests: a persisted fast-sync that a node runs on and follows from,
+  an offloading node serving cold bodies across a restart, and a 300-block
+  fork resolved by ranges.
+
+### Changed
+
+- **Transaction keys, signatures, preimages and scripts are bytes in memory.**
+  `core.HexBytes` replaces hex strings in `Transaction`, `MultisigScript`,
+  `HTLCScript`, `VaultScript`, `ScriptAuth` and `AssetIssue`
+  ([core/hexbytes.go](core/hexbytes.go)). The JSON surface and the consensus
+  encoding are unchanged — every txid, size and signing preimage is
+  byte-identical and the golden vectors pass untouched — so this changes no
+  stored chain, peer or client. Go callers constructing these fields by hand now
+  use `core.MustHex`/`core.ParseHex` (or the `wallet` raw-byte methods
+  `PublicKey`, `SignRaw`, `VerifyRaw`, `MultisigAddressRaw`, `HTLCAddressRaw`,
+  `VaultAddressRaw`, `ScriptAddressRaw`).
+  **One replay caveat:** hex is case-insensitive and bytes are not, so upper-case
+  hex now re-encodes lower-case; a chain containing a transaction whose txid was
+  computed over upper-case text would hash differently. No tool here writes upper
+  case.
+- **`canonicalwitness` is now a no-op upgrade name.** A script witness is held as
+  bytes, so it has one spelling and one txid at every height; the mempool's and
+  the consensus rule's lower-case checks (`canonicalScriptHex`) are gone because
+  there is nothing left for them to refuse. A configuration naming the upgrade
+  still loads.
+- **No whole-chain message.** `getchain`/`chain` are removed from the peer
+  protocol: a node no longer serves its whole chain in one frame and ignores
+  one it is sent. They were the fallback for a fork the ranged path had not
+  resolved, and re-ran the same fork choice and finality guards over the same
+  blocks. A fork suffix longer than one batch is instead held and continued by
+  range from the same peer ([node/forksync.go](node/forksync.go)), bounded by
+  `maxForkBlocks`/`maxForkBytes` and by proof of work. Non-linking headers are
+  answered with a fresh locator (throttled per peer), a refused reorg is now
+  counted where the suffix is refused, and the 64 MiB `chainCap` frame cap is
+  gone. An older node that still asks a newer one for its chain gets no answer
+  and continues by ranges.
+
+### Fixed
+
+- **`/snapshot/{height}` could return the state of the wrong height** on a node
+  that prunes (and, now, offloads): rolling state back through an undo log the
+  node had already discarded changes nothing, so the snapshot of a height below
+  its undo history came back with no error and the wrong accounts. It now answers
+  **410 Gone** (`core.ErrSnapshotTooOld`, `Blockchain.SnapshotAtChecked`).
+
+### Added
+
 - **Identity pinning.** A `-peers` entry may be `<pubkey>@host:port` — for
   `dnas node`, `dnas spv` and `dnas fastsync` alike. The peer must prove that
   node key after the handshake, or the dial is dropped (logged, not banned).

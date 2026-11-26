@@ -70,7 +70,7 @@ func (bc *Blockchain) EnableAddressIndex() {
 	if bc.storePath != "" {
 		log, err := openAddrLog(bc.storePath + ".addridx")
 		if err == nil {
-			if err := log.sync(bc.blocks); err == nil {
+			if err := log.syncAt(len(bc.blocks), func(i int) Block { return bc.bodyLocked(uint64(i)) }); err == nil {
 				bc.addrLog = log
 				bc.addrIndex = nil
 				return
@@ -79,8 +79,8 @@ func (bc *Blockchain) EnableAddressIndex() {
 		}
 	}
 	bc.addrIndex = map[string][]TxLoc{}
-	for _, b := range bc.blocks {
-		bc.indexBlockAddressesLocked(b)
+	for i := range bc.blocks {
+		bc.indexBlockAddressesLocked(bc.bodyLocked(uint64(i)))
 	}
 }
 
@@ -165,7 +165,7 @@ func (bc *Blockchain) AddressHistory(addr string, from uint64, limit int) ([]Add
 		if loc.Height >= uint64(len(bc.blocks)) {
 			continue // index raced a disconnect; the entry is about to be removed
 		}
-		b := bc.blocks[loc.Height]
+		b := bc.bodyLocked(loc.Height)
 		if loc.Index >= len(b.Transactions) {
 			continue
 		}

@@ -26,6 +26,16 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   height any peer has announced so it knows when it is behind, and keeps up to
   `maxSyncPeers` ranges in flight across different peers. Without this a peer that
   answers pings while serving no bodies stalls catch-up indefinitely.
+- `forksync.go` — a fork is resolved by the SUFFIX, in ranges. The peer's
+  headers say where its chain leaves ours; bodies come `maxBlocksBatch` at a time
+  and a reorg is attempted on what has arrived. A full batch that loses the fork
+  choice is held (bounded by `maxForkBlocks` and `maxForkBytes`, and only blocks
+  carrying their own proof of work) and the next range is requested from the same
+  peer. There is no whole-chain message: `getchain`/`chain` were the fallback for
+  a suffix that was refused or did not win, and re-ran the same fork choice and
+  finality guards over the same blocks. A refused reorg is counted where the
+  suffix is refused (`noteRefusedReorg`), and non-linking headers are answered
+  with a fresh locator, throttled per peer.
 - `identity.go` — the node's NETWORK identity key, deliberately separate from
   the wallet: `MsgIdentity` carries the identity's public key and a DNAS address
   is a hash of a public key, so sharing them publishes the address holding the
@@ -125,8 +135,8 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   the real one when it came.
 - Fork sync uses a **block locator**: `getheaders` carries locator hashes, the
   peer replies from the last common block, and only the divergent suffix is
-  pulled and applied via `ReorgFrom`. `getchain`/`chain` remains a deep-fork /
-  bootstrap fallback.
+  pulled and applied via `ReorgFrom`, by range for a suffix longer than one batch
+  (`forksync.go`). There is no whole-chain message.
 - `wire.go` / `wirebuf.go` — the **framed peer wire**. A frame is a format
   byte, a length and a payload, so a reader accepts both JSON and binary and a
   connection can carry a JSON handshake followed by binary blocks without a
@@ -178,7 +188,7 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   `txinv`/`gettx`/`txs`, `getmempool`/`mempool`,
   `inv`/`getdata`/`block`, `cmpctblock`/`getblocktxn`/`blocktxn`,
   `getheaders`/`headers` (+locator), `getblocks`/`blocks`,
-  `getcfilters`/`cfilters`, `getcfheaders`/`cfheaders`, `getchain`/`chain`,
+  `getcfilters`/`cfilters`, `getcfheaders`/`cfheaders`,
   and `ping`/`pong` (keepalive).
 - `dandelion.go` — Dandelion++ transaction relay: a new tx is forwarded down a
   private **stem** to one epoch-stable successor, then **fluffs** into a normal

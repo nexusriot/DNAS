@@ -136,6 +136,10 @@ func htlcSpend(args []string, claim bool) {
 			log.Fatalf("contract holds none of asset %s", *asset)
 		}
 	}
+	htlcScript, err := htlcScriptFromHex(*hash, recPub, sndPub, *timeout)
+	if err != nil {
+		log.Fatalf("bad htlc script: %v", err)
+	}
 	tx := core.Transaction{
 		From:    addr,
 		To:      *to,
@@ -143,7 +147,7 @@ func htlcSpend(args []string, claim bool) {
 		Fee:     *fee,
 		Nonce:   acc.Nonce,
 		AssetID: *asset,
-		HTLC:    &core.HTLCScript{Hash: *hash, Recipient: recPub, Sender: sndPub, Timeout: *timeout},
+		HTLC:    htlcScript,
 	}
 	if claim {
 		raw, err := hex.DecodeString(*preimage)
@@ -225,4 +229,23 @@ func postJSON(url string, v any) error {
 		return fmt.Errorf("%s", resp.Status)
 	}
 	return nil
+}
+
+// htlcScriptFromHex builds the script from the hex the command line carries.
+// The address derivation validates the lengths, so a malformed key or hash is
+// reported by whoever asked for the address; this only has to decode.
+func htlcScriptFromHex(hash, recipient, sender string, timeout uint64) (*core.HTLCScript, error) {
+	h, err := core.ParseHex(hash)
+	if err != nil {
+		return nil, fmt.Errorf("hash: %w", err)
+	}
+	r, err := core.ParseHex(recipient)
+	if err != nil {
+		return nil, fmt.Errorf("recipient: %w", err)
+	}
+	snd, err := core.ParseHex(sender)
+	if err != nil {
+		return nil, fmt.Errorf("sender: %w", err)
+	}
+	return &core.HTLCScript{Hash: h, Recipient: r, Sender: snd, Timeout: timeout}, nil
 }

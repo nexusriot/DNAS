@@ -927,7 +927,12 @@ func (sw *SPVWallet) issue(base, keyFile string, args []string, save func()) {
 		fmt.Printf("insufficient coin for fee: have %s, need %s\n", core.FormatAmount(acc.Balance), core.FormatAmount(fee))
 		return
 	}
-	issue := &core.AssetIssue{Ticker: args[0], Supply: supply, Metadata: meta}
+	metaBytes, err := core.ParseHex(meta)
+	if err != nil {
+		fmt.Println("metadata is not hex:", err)
+		return
+	}
+	issue := &core.AssetIssue{Ticker: args[0], Supply: supply, Metadata: metaBytes}
 	tx := core.Transaction{From: w.Address(), Fee: fee, Nonce: nonce, Issue: issue}
 	if err := tx.Sign(w); err != nil {
 		fmt.Println("sign:", err)

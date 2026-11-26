@@ -130,8 +130,10 @@ Usage:
   dnas spv [-api URL] wallet ...      persistent light wallet (add/update/status/list; -watch follows new blocks)
   dnas spv [-api URL] wallet -key F new|send <to> <amount>   self-custodial light wallet (signs locally)
   dnas spv [-api URL] wallet -key F sendmany <addr:amt>...    pay many addresses in one transaction
-  dnas fastsync [-api URL] [-peers LIST] [-netkey KEY] [-checkpoint H:HASH]
-                                      bootstrap state from a verified snapshot
+  dnas fastsync [-api URL] [-db PATH] [-peers LIST] [-netkey KEY] [-checkpoint H:HASH]
+                                      bootstrap state from a verified snapshot; with -db,
+                                      write it to a block store that
+                                      'dnas node -db PATH' opens
   dnas miner -api URL -address ADDR   external miner (get template, mine, submit)
   dnas htlc new                       mint a preimage + hash for an atomic swap
   dnas htlc <address|claim|refund>    build hash-time-locked contract spends
@@ -181,7 +183,11 @@ Node flags:
   -maxpeers N     maximum outbound peer connections (default 8)
   -mempool N      max pending transactions (default 5000)
   -minrelayfee N  base min relay fee, base units per byte; rises with load (default 10)
-  -prune N        keep only the N most recent block bodies in memory (0 = keep all)
+  -prune N        keep only the N most recent block bodies and DISCARD the rest
+                  (0 = keep all; old bodies, proofs and filters stop being served)
+  -offload N      keep only the N most recent block bodies in MEMORY and read
+                  older ones back from the block log on demand (0 = all in
+                  memory); history stays served. Exclusive with -prune.
   -audit N        re-derive and verify this node's whole ledger every N blocks
                   (0 = never; costs O(ledger), see GET /audit)
   -triecache N    hold the state-trie cache in a file of N slots instead of RAM
@@ -495,7 +501,8 @@ func runNode(args []string) {
 	mempoolMax := fs.Int("mempool", cfg.integer("mempool", core.DefaultMempoolSize), "max pending transactions")
 	minRelayFee := fs.Int("minrelayfee", cfg.integer("minrelayfee", int(core.DefaultMinRelayFee)), "base minimum relay fee in base units (rises with mempool load; 0 disables)")
 	console := fs.Bool("console", cfg.boolean("console", false), "run the interactive console even when stdin is not a terminal (for scripts)")
-	prune := fs.Int("prune", cfg.integer("prune", 0), "keep only this many recent block bodies in memory (0 = keep all; minimum "+strconv.Itoa(core.MinPruneKeep)+")")
+	prune := fs.Int("prune", cfg.integer("prune", 0), "keep only this many recent block bodies and discard the rest (0 = keep all; minimum "+strconv.Itoa(core.MinPruneKeep)+")")
+	offload := fs.Int("offload", cfg.integer("offload", 0), "keep only this many recent block bodies in memory and read older ones back from the block log (0 = all in memory; minimum "+strconv.Itoa(core.MinPruneKeep)+"; exclusive with -prune)")
 	// Off by default: the check is O(ledger) and holds the chain's read lock for
 	// its duration, so it is a cost an operator opts into, not one every node
 	// pays. Worth it where being silently wrong is worst — an archival node, or
@@ -654,7 +661,7 @@ func runNode(args []string) {
 			AddrIndex: *addrIndex, Faucet: *faucet, ShareFactor: *shareFactor,
 			MempoolMax: *mempoolMax, MinRelayFee: *minRelayFee,
 			APIRate: *apiRate, APIBurst: *apiBurst, Webhooks: parsePeers(*webhooks),
-			Prune:    *prune,
+			Prune: *prune, Offload: *offload,
 			LogLevel: level.String(), LogJSON: *logJSON,
 			Checkpoints: parsePeers(*checkpoints), Upgrades: parsePeers(*upgrades),
 			Deployments: parsePeers(*deployments), SignalBits: *signalBits,
@@ -685,20 +692,28 @@ func runNode(args []string) {
 		node.Infof("created node identity", "file", identityPath)
 	}
 
-	var chain *core.Blockchain
+	if *offload < 0 || *prune < 0 {
+		log.Fatal("-offload and -prune must not be negative")
+	}
+	if *offload > 0 && *prune > 0 {
+		log.Fatal("-offload and -prune are exclusive: pruning discards the bodies that offloading reads back from the block log")
+	}
+	opts := core.OpenOptions{Offload: uint64(*offload)}
 	if *diskState {
-		accounts := *dbPath + ".accounts"
-		chain, err = core.OpenDisk(*dbPath, accounts)
-		if err != nil {
-			log.Fatalf("open chain %s: %v", *dbPath, err)
+		opts.StatePath = *dbPath + ".accounts"
+	}
+	chain, err := core.OpenWith(*dbPath, opts)
+	if err != nil {
+		log.Fatalf("open chain %s: %v", *dbPath, err)
+	}
+	node.Infof("chain opened", "height", chain.Height(), "db", *dbPath, "accounts", opts.StatePath)
+	if *offload > 0 {
+		node.Infof("body offloading enabled", "resident_bodies", chain.OffloadKeep(),
+			"note", "older bodies are read back from the block log on demand; startup streamed the log")
+		if uint64(*offload) != chain.OffloadKeep() {
+			node.Warnf("offload raised to the minimum", "asked", *offload, "using", chain.OffloadKeep(),
+				"why", "a node must keep the bodies a reorg can reach")
 		}
-		node.Infof("chain opened", "height", chain.Height(), "db", *dbPath, "accounts", accounts)
-	} else {
-		chain, err = core.Open(*dbPath)
-		if err != nil {
-			log.Fatalf("open chain %s: %v", *dbPath, err)
-		}
-		node.Infof("chain opened", "height", chain.Height(), "db", *dbPath)
 	}
 	if *addrIndex {
 		chain.EnableAddressIndex() // built once here, maintained as blocks connect

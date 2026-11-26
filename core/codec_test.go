@@ -2,7 +2,6 @@ package core
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 
 	"github.com/nexusriot/DNAS/wallet"
@@ -44,11 +43,12 @@ func TestSigningBytesExcludeAuthorization(t *testing.T) {
 	// Flip the last signature byte rather than forcing it to a constant, which
 	// would be a no-op (and a 1-in-256 flake) when the byte already holds it.
 	tampered := tx
-	flipped := "00"
-	if strings.HasSuffix(tx.Signature, flipped) {
-		flipped = "01"
+	flipped := byte(0x00)
+	if tx.Signature[len(tx.Signature)-1] == flipped {
+		flipped = 0x01
 	}
-	tampered.Signature = tx.Signature[:len(tx.Signature)-2] + flipped
+	tampered.Signature = tx.Signature.Clone()
+	tampered.Signature[len(tampered.Signature)-1] = flipped
 	if !bytes.Equal(tx.signingBytes(), tampered.signingBytes()) {
 		t.Fatal("signing bytes must not depend on the signature field")
 	}

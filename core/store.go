@@ -125,6 +125,17 @@ func openStore(path string) (*blockStore, []Block, error) {
 // openStoreFile opens the log without looking at a reorg commit. recoverReorg
 // calls it, so it must not call recoverReorg — that would recurse.
 func openStoreFile(path string) (*blockStore, []Block, error) {
+	return openStoreFileSink(path, nil)
+}
+
+// openStoreFileSink is openStoreFile that can hand each record to a sink as it
+// is decoded instead of collecting them. A node that offloads bodies replays
+// through it, so opening a long chain holds one block at a time rather than the
+// whole log: collecting them first is exactly the O(chain) peak the offload
+// window exists to remove. A sink error aborts the open and leaves the file
+// exactly as it was (the torn-record truncation happens only after a clean
+// pass), so a caller can fall back to the collecting open.
+func openStoreFileSink(path string, sink func(i int, b Block) error) (*blockStore, []Block, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, nil, err
@@ -162,11 +173,18 @@ func openStoreFile(path string) (*blockStore, []Block, error) {
 			corrupt = true
 			break
 		}
-		blocks = append(blocks, b)
+		if sink != nil {
+			if err := sink(len(s.offsets), b); err != nil {
+				f.Close()
+				return nil, nil, err
+			}
+		} else {
+			blocks = append(blocks, b)
+		}
 		s.offsets = append(s.offsets, off)
 		off += 4 + int64(n)
 	}
-	if corrupt && len(blocks) == 0 && fileLen > 0 {
+	if corrupt && len(s.offsets) == 0 && fileLen > 0 {
 		f.Close()
 		return nil, nil, errors.New("not a DNAS block store (unrecognized or fully corrupt file)")
 	}

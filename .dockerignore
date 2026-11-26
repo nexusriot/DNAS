@@ -73,3 +73,26 @@ tui/
 .claude
 __pycache__/
 *.pyc
+
+# .dockerignore patterns are anchored at the context root — unlike .gitignore,
+# there is no implicit "any depth" — so everything above only excludes
+# top-level files. A node run from a subdirectory leaves its chain and its KEYS
+# there, and `COPY . .` would bake them into the image. These are the nested
+# forms of the key material and chain state, plus the soft-state files the node
+# writes beside -db that the list above never named.
+**/*.db
+**/*.db.*
+**/wallet*.json
+**/nodekey*.json
+**/dnas-backup*.json
+**/spvwallet*.json
+**/addrs.json
+**/peers.json
+**/bans.json
+**/mempool.json
+**/reorgs.json
+**/shares.json
+**/pool.json
+**/node.json
+*.tmp
+*.log

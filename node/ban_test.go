@@ -59,9 +59,10 @@ func TestForkHeadersNotPenalised(t *testing.T) {
 	if n.bans.scoreOf(p.id) != 0 {
 		t.Fatalf("a non-linking (fork) header batch should not be penalised, score = %d", n.bans.scoreOf(p.id))
 	}
-	// It should instead fall back to a whole-chain request.
+	// It should instead be answered with a fresh locator — never a request for
+	// the peer's whole chain.
 	got := sentMsgs(t, buf)
-	if len(got) != 1 || got[0].Type != MsgGetChain {
-		t.Fatalf("fork should trigger the whole-chain fallback: %+v", got)
+	if len(got) != 1 || got[0].Type != MsgGetHeaders || len(got[0].Locator) == 0 {
+		t.Fatalf("non-linking headers should be answered with a locator: %+v", got)
 	}
 }

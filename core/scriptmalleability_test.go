@@ -1,47 +1,84 @@
 package core
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/nexusriot/DNAS/wallet"
 )
 
-// Flipping the case of a witness item leaves a script spend valid — the VM
-// decodes the same bytes — but changes its txid. The mempool refuses the
-// mutated copy, so honest nodes do not relay it.
-func TestMempoolRefusesCaseMutatedScriptWitness(t *testing.T) {
+// upperWitness rewrites the predicate and every witness item of tx to UPPER
+// CASE inside the JSON text it appears in, which is what a relay that wanted to
+// mint a second txid would do on the wire. It fails the test if the rewrite
+// changed nothing (a witness with no a-f digit would make the check vacuous).
+func upperWitness(t *testing.T, text string, tx Transaction) string {
+	t.Helper()
+	out := text
+	items := append([]HexBytes{tx.Script.Script}, tx.Script.Args...)
+	for _, it := range items {
+		lower := it.String()
+		if lower == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, `"`+lower+`"`, `"`+strings.ToUpper(lower)+`"`)
+	}
+	if out == text {
+		t.Fatal("precondition: upper-casing the witness changed nothing")
+	}
+	return out
+}
+
+// Flipping the case of a witness item used to leave a script spend valid while
+// changing its txid. A transaction now holds those fields as bytes, so the same
+// text in another case decodes to the same transaction: it verifies, has the
+// same txid, and re-encodes as lowercase. A relay cannot mint a second id.
+func TestCaseFlippedScriptWitnessIsTheSameTransaction(t *testing.T) {
 	alice, _ := wallet.New()
 	script, err := ScriptPayToPubKey(pubHex(alice))
 	if err != nil {
 		t.Fatal(err)
 	}
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, alice, tx)}
-	if err := canonicalScriptHex(tx); err != nil {
+	tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
+	if err := tx.VerifySignature(); err != nil {
 		t.Fatalf("a wallet-built spend was refused: %v", err)
 	}
 
-	mutated := tx
-	mutated.Script = &ScriptAuth{Script: script, Args: []string{strings.ToUpper(tx.Script.Args[0])}}
-	if err := mutated.VerifySignature(); err != nil {
-		t.Fatalf("precondition: the case-flipped witness should still verify: %v", err)
+	raw, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if mutated.Hash() == tx.Hash() {
-		t.Fatal("precondition: the mutation should change the txid")
+	upper := upperWitness(t, string(raw), tx)
+
+	var flipped Transaction
+	if err := json.Unmarshal([]byte(upper), &flipped); err != nil {
+		t.Fatalf("upper-case witness hex was rejected: %v", err)
 	}
-	if err := canonicalScriptHex(mutated); err == nil {
-		t.Fatal("a case-mutated witness passed relay policy")
+	if err := flipped.VerifySignature(); err != nil {
+		t.Fatalf("the case-flipped witness should still verify: %v", err)
 	}
-	upper := tx
-	upper.Script = &ScriptAuth{Script: strings.ToUpper(script), Args: tx.Script.Args}
-	if err := canonicalScriptHex(upper); err == nil {
-		t.Fatal("an upper-case script passed relay policy")
+	if flipped.Hash() != tx.Hash() {
+		t.Fatal("case-flipping the witness minted a second txid")
+	}
+	again, err := json.Marshal(flipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != string(raw) {
+		t.Fatalf("the flipped copy did not re-marshal to the lowercase form:\n got %s\nwant %s", again, raw)
 	}
 
+	// The mempool sees one transaction, not two.
 	mp := NewMempool()
-	if _, err := mp.Add(mutated); err == nil || !strings.Contains(err.Error(), "non-canonical") {
-		t.Fatalf("mempool Add of the mutated copy: %v, want a non-canonical refusal", err)
+	if added, err := mp.Add(tx); err != nil || !added {
+		t.Fatalf("mempool Add of the original: added=%v err=%v", added, err)
+	}
+	if added, err := mp.Add(flipped); err != nil || added {
+		t.Fatalf("the case-flipped copy: added=%v err=%v, want a duplicate (false, nil)", added, err)
+	}
+	if mp.Size() != 1 {
+		t.Fatalf("mempool holds %d transactions, want 1", mp.Size())
 	}
 }
 
@@ -66,35 +103,54 @@ func fundedScriptChain(t *testing.T) (*Blockchain, string, string, *wallet.Walle
 	return bc, script, addr, alice, funder
 }
 
-// Under canonicalwitness a block may not carry a case-mutated script spend;
-// below it, the same block is valid, so an existing chain replays unchanged.
-func TestCanonicalWitnessIsEnforcedByConsensusFromItsHeight(t *testing.T) {
+// A block carrying the case-flipped copy of a script spend is the same block:
+// same merkle root, same hash, accepted — whether or not canonicalwitness is
+// scheduled, since that upgrade is now a no-op and the type enforces the rule
+// at every height.
+func TestCaseFlippedScriptWitnessBlockIsIdenticalAtEverySchedule(t *testing.T) {
 	withUpgradeAt(t, UpgradeScript, 0)
 	dest, _ := wallet.New()
-	mutatedSpend := func(script, addr string, alice *wallet.Wallet) Transaction {
+	spendFor := func(script, addr string, alice *wallet.Wallet) Transaction {
 		tx := Transaction{From: addr, To: dest.Address(), Amount: Coin,
-			Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: script}}
-		tx.Script.Args = []string{strings.ToUpper(signFor(t, alice, tx))}
+			Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: MustHex(script)}}
+		tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
 		return tx
 	}
-
-	// Not active: accepted, as it always was.
-	withoutUpgrade(t, UpgradeCanonicalWitness)
-	bc, script, addr, alice, funder := fundedScriptChain(t)
-	mustAdd(t, bc, mineOn(t, bc, funder.Address(), []Transaction{mutatedSpend(script, addr, alice)}))
-
-	// Active from the next block: refused.
-	bc, script, addr, alice, funder = fundedScriptChain(t)
-	withUpgradeAt(t, UpgradeCanonicalWitness, bc.Height()+1)
-	blk := mineOn(t, bc, funder.Address(), []Transaction{mutatedSpend(script, addr, alice)})
-	if err := bc.AddBlock(blk); err == nil || !strings.Contains(err.Error(), "non-canonical") {
-		t.Fatalf("a block with a case-mutated witness under canonicalwitness: %v", err)
+	check := func(t *testing.T, bc *Blockchain, script, addr string, alice *wallet.Wallet, funder *wallet.Wallet) {
+		tx := spendFor(script, addr, alice)
+		blk := mineOn(t, bc, funder.Address(), []Transaction{tx})
+		raw, err := json.Marshal(blk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var flipped Block
+		if err := json.Unmarshal([]byte(upperWitness(t, string(raw), tx)), &flipped); err != nil {
+			t.Fatalf("a block with upper-case witness hex was rejected on decode: %v", err)
+		}
+		if flipped.Hash != blk.Hash || flipped.MerkleRoot != blk.MerkleRoot {
+			t.Fatal("the case-flipped block names a different hash or merkle root")
+		}
+		if got := MerkleRoot(flipped.Transactions); got != blk.MerkleRoot {
+			t.Fatalf("merkle root of the flipped transactions = %s, want %s", got, blk.MerkleRoot)
+		}
+		if flipped.Transactions[len(flipped.Transactions)-1].Hash() != tx.Hash() {
+			t.Fatal("the flipped transaction has a different txid")
+		}
+		if err := bc.AddBlock(flipped); err != nil {
+			t.Fatalf("the case-flipped block was refused: %v", err)
+		}
 	}
-	// The canonical spend is fine.
-	ok := Transaction{From: addr, To: dest.Address(), Amount: Coin,
-		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: script}}
-	ok.Script.Args = []string{signFor(t, alice, ok)}
-	mustAdd(t, bc, mineOn(t, bc, funder.Address(), []Transaction{ok}))
+
+	t.Run("unscheduled", func(t *testing.T) {
+		withoutUpgrade(t, UpgradeCanonicalWitness)
+		bc, script, addr, alice, funder := fundedScriptChain(t)
+		check(t, bc, script, addr, alice, funder)
+	})
+	t.Run("scheduled", func(t *testing.T) {
+		bc, script, addr, alice, funder := fundedScriptChain(t)
+		withUpgradeAt(t, UpgradeCanonicalWitness, bc.Height()+1)
+		check(t, bc, script, addr, alice, funder)
+	})
 }
 
 func TestCanonicalWitnessIsAKnownUpgrade(t *testing.T) {

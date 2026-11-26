@@ -108,6 +108,10 @@ func buildMultisigSpend(threshold int, members []string, to string, amount, fee,
 	// the same thing.
 	sorted := append([]string(nil), members...)
 	sort.Strings(sorted)
+	sortedKeys, err := parseKeyList(sorted)
+	if err != nil {
+		return core.Transaction{}, err
+	}
 	return core.Transaction{
 		From:     addr,
 		To:       to,
@@ -116,8 +120,21 @@ func buildMultisigSpend(threshold int, members []string, to string, amount, fee,
 		Nonce:    nonce,
 		AssetID:  assetID,
 		Memo:     memo,
-		Multisig: &core.MultisigScript{Threshold: threshold, PubKeys: sorted},
+		Multisig: &core.MultisigScript{Threshold: threshold, PubKeys: sortedKeys},
 	}, nil
+}
+
+// parseKeyList decodes member public keys given as hex on the command line.
+func parseKeyList(keys []string) ([]core.HexBytes, error) {
+	out := make([]core.HexBytes, len(keys))
+	for i, k := range keys {
+		raw, err := core.ParseHex(k)
+		if err != nil {
+			return nil, fmt.Errorf("member key %d is not hex: %w", i+1, err)
+		}
+		out[i] = raw
+	}
+	return out, nil
 }
 
 func multisigPropose(args []string) {
@@ -260,7 +277,7 @@ func addMemberSignature(tx *core.Transaction, w *wallet.Wallet) error {
 	pub := w.PublicKeyHex()
 	member := false
 	for _, k := range tx.Multisig.PubKeys {
-		if k == pub {
+		if k.String() == pub {
 			member = true
 			break
 		}
@@ -271,7 +288,7 @@ func addMemberSignature(tx *core.Transaction, w *wallet.Wallet) error {
 	}
 	msg := multisigSigningBytes(*tx)
 	for _, sig := range tx.Signatures {
-		if wallet.Verify(pub, sig, msg) {
+		if wallet.VerifyRaw(w.PublicKey(), sig, msg) {
 			return errors.New("this key has already signed (consensus needs M DISTINCT members)")
 		}
 	}
@@ -355,7 +372,7 @@ func multisigInspect(args []string) {
 	for _, pk := range tx.Multisig.PubKeys {
 		mark := " "
 		for _, sig := range tx.Signatures {
-			if wallet.Verify(pk, sig, msg) {
+			if wallet.VerifyRaw(pk, sig, msg) {
 				mark = "x"
 				break
 			}

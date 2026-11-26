@@ -9,13 +9,13 @@ import "testing"
 func TestCodecRoundTripsEveryOptionalField(t *testing.T) {
 	cases := map[string]Transaction{
 		"script": {From: "dnasaa", To: "dnasbb", Amount: 5, Fee: 1, Nonce: 2,
-			Script: &ScriptAuth{Script: "51", Args: []string{"aa", "bbcc"}}},
+			Script: &ScriptAuth{Script: MustHex("51"), Args: []HexBytes{MustHex("aa"), MustHex("bbcc")}}},
 		"script-no-args": {From: "dnasaa", To: "dnasbb", Amount: 5,
-			Script: &ScriptAuth{Script: "5151"}},
+			Script: &ScriptAuth{Script: MustHex("5151")}},
 		"name": {From: "dnasaa", Fee: 9, Nonce: 1,
 			Name: &NameOp{Op: "register", Name: "alice", Target: "dnascc", Periods: 3}},
 		"nft": {From: "dnasaa", Fee: 9,
-			Issue: &AssetIssue{Ticker: "ART", Supply: 1, Metadata: "ab12"}},
+			Issue: &AssetIssue{Ticker: "ART", Supply: 1, Metadata: MustHex("ab12")}},
 		"fungible-issue": {From: "dnasaa", Fee: 9, Issue: &AssetIssue{Ticker: "GOLD", Supply: 100}},
 		"plain":          {From: "dnasaa", To: "dnasbb", Amount: 1, Fee: 1},
 	}

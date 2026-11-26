@@ -27,7 +27,7 @@ func TestMultisigVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := Transaction{From: addr, To: "dnasdest", Amount: Coin, Nonce: 0,
-		Multisig: &MultisigScript{Threshold: 2, PubKeys: pks}}
+		Multisig: &MultisigScript{Threshold: 2, PubKeys: mustHexList(pks)}}
 
 	sign := func(signers ...*wallet.Wallet) Transaction {
 		tx := base
@@ -54,7 +54,7 @@ func TestMultisigVerification(t *testing.T) {
 
 	// Script that doesn't hash to From (claims a lower threshold).
 	forged := sign(ws[0])
-	forged.Multisig = &MultisigScript{Threshold: 1, PubKeys: pks}
+	forged.Multisig = &MultisigScript{Threshold: 1, PubKeys: mustHexList(pks)}
 	if forged.VerifySignature() == nil {
 		t.Error("a script not matching the sender address must be rejected")
 	}
@@ -87,7 +87,7 @@ func TestMultisigSpendOnChain(t *testing.T) {
 	matureCoinbase(t, bc)
 
 	spend := Transaction{From: msAddr, To: bob.Address(), Amount: 10 * Coin, Fee: Coin, Nonce: 0,
-		Multisig: &MultisigScript{Threshold: 2, PubKeys: pks}}
+		Multisig: &MultisigScript{Threshold: 2, PubKeys: mustHexList(pks)}}
 	spend.AddSignature(ws[0])
 	spend.AddSignature(ws[1])
 	if err := bc.AddBlock(mineOn(t, bc, miner.Address(), []Transaction{spend})); err != nil {
@@ -112,7 +112,7 @@ func TestMultisigInsufficientSignaturesRejectedOnChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	spend := Transaction{From: msAddr, To: "dnasx", Amount: Coin, Nonce: 0,
-		Multisig: &MultisigScript{Threshold: 2, PubKeys: pks}}
+		Multisig: &MultisigScript{Threshold: 2, PubKeys: mustHexList(pks)}}
 	spend.AddSignature(ws[0]) // only 1 of 2
 	if err := bc.AddBlock(mineOn(t, bc, msAddr, []Transaction{spend})); err == nil {
 		t.Fatal("a block with an under-signed multisig spend must be rejected")

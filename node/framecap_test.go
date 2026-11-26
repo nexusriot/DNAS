@@ -75,7 +75,7 @@ func TestUnknownTypeGetsTheSmallCap(t *testing.T) {
 func TestPeekIdentifiesEveryRealMessageType(t *testing.T) {
 	for _, typ := range []MsgType{
 		MsgPing, MsgPong, MsgInv, MsgBlock, MsgBlocks, MsgHeaders, MsgGetHeaders,
-		MsgTx, MsgTxs, MsgTxInv, MsgGetTx, MsgMempool, MsgChain, MsgCmpctBlock,
+		MsgTx, MsgTxs, MsgTxInv, MsgGetTx, MsgMempool, MsgCmpctBlock,
 		MsgHello, MsgPeers, MsgIdentity, MsgVersion,
 	} {
 		payload := encodeMessageBinary(Message{Type: typ})

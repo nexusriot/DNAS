@@ -40,7 +40,7 @@ func TestMultisigKeyCountIsBounded(t *testing.T) {
 	}
 	tx := Transaction{
 		From: "dnasdeadbeef", To: "dnasdeadbeef", Amount: 1, Fee: 1,
-		Multisig: &MultisigScript{Threshold: 1, PubKeys: pks}, Signatures: sigs,
+		Multisig: &MultisigScript{Threshold: 1, PubKeys: mustHexList(pks)}, Signatures: mustHexList(sigs),
 	}
 	start := time.Now()
 	if err := tx.VerifySignature(); err == nil {
@@ -93,7 +93,7 @@ func TestMultisigRejectsPaddedSignatures(t *testing.T) {
 
 	spend := Transaction{
 		From: msAddr, To: dest.Address(), Amount: testFee, Fee: testFee, Nonce: 0,
-		Multisig: &MultisigScript{Threshold: 2, PubKeys: pks},
+		Multisig: &MultisigScript{Threshold: 2, PubKeys: mustHexList(pks)},
 	}
 	spend.AddSignature(ws[0])
 	spend.AddSignature(ws[1])
@@ -102,7 +102,7 @@ func TestMultisigRejectsPaddedSignatures(t *testing.T) {
 	}
 
 	padded := spend
-	padded.Signatures = append(append([]string(nil), spend.Signatures...), strings.Repeat("ab", 64))
+	padded.Signatures = append(append([]HexBytes(nil), spend.Signatures...), MustHex(strings.Repeat("ab", 64)))
 	if err := padded.VerifySignature(); err == nil {
 		t.Fatal("a padded signature list was accepted")
 	}
@@ -112,7 +112,7 @@ func TestMultisigRejectsPaddedSignatures(t *testing.T) {
 
 	// A signature list longer than the member list is refused outright.
 	tooMany := spend
-	tooMany.Signatures = []string{spend.Signatures[0], spend.Signatures[1], spend.Signatures[0], spend.Signatures[1]}
+	tooMany.Signatures = []HexBytes{spend.Signatures[0], spend.Signatures[1], spend.Signatures[0], spend.Signatures[1]}
 	if err := tooMany.VerifySignature(); err == nil {
 		t.Fatal("more signatures than members was accepted")
 	}

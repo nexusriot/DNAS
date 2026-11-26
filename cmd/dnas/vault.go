@@ -103,7 +103,7 @@ func vaultSpendCmd(args []string) {
 		Amount: acc.Balance - *fee,
 		Fee:    *fee,
 		Nonce:  acc.Nonce,
-		Vault:  &core.VaultScript{Hot: hotKey, Cold: coldKey, Unlock: *unlock},
+		Vault:  &core.VaultScript{Hot: core.MustHex(hotKey), Cold: core.MustHex(coldKey), Unlock: *unlock},
 	}
 	tx.SignVault(w)
 	if err := tx.VerifySignature(); err != nil { // local sanity check before submitting

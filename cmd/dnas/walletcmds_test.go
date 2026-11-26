@@ -56,12 +56,12 @@ func TestAMessageSignatureIsNotATransactionSignature(t *testing.T) {
 	w, _ := wallet.New()
 	victim, _ := wallet.New()
 	tx := core.Transaction{From: w.Address(), To: victim.Address(), Amount: 5 * core.Coin,
-		Fee: 1000, Nonce: 0, PubKey: w.PublicKeyHex()}
+		Fee: 1000, Nonce: 0, PubKey: w.PublicKey()}
 
 	// Someone asks for "a signature proving you own your address" and hands over
 	// the transaction's own signing bytes as the message. The signature they get
 	// back must not authorize the transfer.
-	tx.Signature = w.SignMessage(tx.SigningMessage())
+	tx.Signature = core.MustHex(w.SignMessage(tx.SigningMessage()))
 	if err := tx.VerifySignature(); err == nil {
 		t.Fatal("a message signature authorized a transaction")
 	}
@@ -70,7 +70,7 @@ func TestAMessageSignatureIsNotATransactionSignature(t *testing.T) {
 	if err := tx.Sign(w); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wallet.VerifyMessage(w.PublicKeyHex(), tx.Signature, tx.SigningMessage()); err == nil {
+	if _, err := wallet.VerifyMessage(w.PublicKeyHex(), tx.Signature.String(), tx.SigningMessage()); err == nil {
 		t.Fatal("a transaction signature verified as a message signature")
 	}
 }

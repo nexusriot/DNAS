@@ -45,6 +45,7 @@ type effectiveConfig struct {
 	APIRate     int
 	APIBurst    int
 	Prune       int
+	Offload     int
 	Webhooks    []string
 	LogLevel    string
 	LogJSON     bool
@@ -119,6 +120,11 @@ func printEffectiveConfig(c effectiveConfig) {
 		row("prune", fmt.Sprintf("keep %d recent bodies", c.Prune))
 	} else {
 		row("prune", "off (all bodies kept)")
+	}
+	if c.Offload > 0 {
+		row("offload", fmt.Sprintf("keep %d recent bodies in memory, rest read from the log", c.Offload))
+	} else {
+		row("offload", "off (all bodies in memory)")
 	}
 	row("webhooks", list(c.Webhooks))
 	row("checkpoints", list(c.Checkpoints))

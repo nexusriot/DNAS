@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
@@ -23,7 +24,7 @@ func htlcFixture(t *testing.T, timeout uint64) (bc *Blockchain, alice, bob *wall
 	if err != nil {
 		t.Fatal(err)
 	}
-	script = &HTLCScript{Hash: hash, Recipient: alice.PublicKeyHex(), Sender: bob.PublicKeyHex(), Timeout: timeout}
+	script = &HTLCScript{Hash: MustHex(hash), Recipient: alice.PublicKey(), Sender: bob.PublicKey(), Timeout: timeout}
 
 	if err := bc.AddBlock(mineOn(t, bc, addr, nil)); err != nil { // fund via coinbase
 		t.Fatal(err)
@@ -52,7 +53,7 @@ func TestHTLCClaimOnChain(t *testing.T) {
 	}
 	// The preimage is now published on-chain — the property atomic swaps rely on.
 	proof, _ := bc.FindTxProof(claim.Hash())
-	if proof.Tx.Preimage != hex.EncodeToString(preimage) {
+	if !bytes.Equal(proof.Tx.Preimage, preimage) {
 		t.Fatal("claim must publish the preimage on-chain")
 	}
 }
@@ -98,7 +99,7 @@ func TestHTLCVerificationFailures(t *testing.T) {
 	sum := sha256.Sum256(preimage)
 	hash := hex.EncodeToString(sum[:])
 	addr, _ := wallet.HTLCAddress(hash, alice.PublicKeyHex(), bob.PublicKeyHex(), 50)
-	script := &HTLCScript{Hash: hash, Recipient: alice.PublicKeyHex(), Sender: bob.PublicKeyHex(), Timeout: 50}
+	script := &HTLCScript{Hash: MustHex(hash), Recipient: alice.PublicKey(), Sender: bob.PublicKey(), Timeout: 50}
 
 	base := func() Transaction {
 		return Transaction{From: addr, To: alice.Address(), Amount: Coin, Nonce: 0, HTLC: script}
@@ -134,7 +135,7 @@ func TestHTLCVerificationFailures(t *testing.T) {
 
 	// A script that does not hash to From (timeout differs from the funded one).
 	forged := base()
-	forged.HTLC = &HTLCScript{Hash: hash, Recipient: alice.PublicKeyHex(), Sender: bob.PublicKeyHex(), Timeout: 999}
+	forged.HTLC = &HTLCScript{Hash: MustHex(hash), Recipient: alice.PublicKey(), Sender: bob.PublicKey(), Timeout: 999}
 	forged.SignHTLCClaim(alice, preimage)
 	if forged.VerifySignature() == nil {
 		t.Error("a script not matching the sender address must fail")

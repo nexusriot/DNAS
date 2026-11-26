@@ -37,6 +37,7 @@ documents and some code comments cite them.)
 [8d9. Looking after a running node](#8d9-looking-after-a-running-node) ·
 [8d9b. Webhooks](#8d9b-getting-told-about-a-payment-webhooks) ·
 [8d9c. Pruning](#8d9c-running-a-node-that-does-not-grow-pruning) ·
+[8d9d. Offloading bodies](#8d9d-keeping-history-without-keeping-it-in-memory-offloading) ·
 [8d10. Identity vs wallet](#8d10-a-nodes-identity-is-not-its-wallet) ·
 [8d19. One command that checks everything](#8d19-one-command-that-checks-everything-dnas-doctor) ·
 [8d20. Dashboards and alerts](#8d20-dashboards-and-alerts) ·
@@ -454,6 +455,24 @@ every block it validated links into it. With `-peers` (p2p addresses, plus
 A failure there is printed as `✗ filter headers NOT verified` — the balances
 are still reported, since they do not depend on it.
 
+By default the verified chain is discarded when the command exits. With `-db` it
+is **written to a block store** instead, and a node started on that store is a
+fast-synced node — it comes up on the snapshot's chain, follows the network from
+its tip, and keeps what it learned across restarts:
+
+```sh
+dnas fastsync -api localhost:8080 -db fast/chain.db      # verify, then persist
+dnas node -network <same network> -db fast/chain.db -peers localhost:3000
+```
+
+The store must be fresh (a path that already holds a chain is refused, never
+merged). It is header-only below the snapshot and keeps the recent bodies the
+next block needs to validate exactly as every full node does, plus every body it
+then downloaded; if the command is cut short, what was written is a valid,
+shorter chain the node finishes by syncing. The filter-header chain *below* the
+snapshot is checked but not stored, so that node serves filters only from just
+above its snapshot (it answers 410 below, like any fast-synced node).
+
 `dnas spv` takes `-peers` too, and uses it for two checks. Every spv command
 first asks each peer where its chain leaves the API node's: a peer holding a
 branch with more work makes the command refuse (the API node is serving a stale
@@ -815,6 +834,47 @@ would tell a light client its address is provably not in a block the node cannot
 even read. The filter-*header* chain is cached as blocks connect, so a node that
 followed the chain from genesis keeps serving all of it even after pruning.
 
+## 8d9d. Keeping history without keeping it in memory (offloading)
+
+Pruning (above) bounds memory by *discarding* old bodies, so a pruned node can no
+longer serve them. If the node must keep serving history — an explorer, an
+archive, a node backing a wallet service — offload instead:
+
+```sh
+dnas node -offload 1000 -api :8080 &    # 1000 recent bodies in memory, the rest in chain.db
+curl -s localhost:8080/info | jq '{body_height, offload}'
+```
+
+Old bodies stay in the block log and are read back on demand, so
+`/block/{i}`, `/proof/{txhash}`, `/tx/{hash}`, `/cfilter/{i}` and
+`/address/{addr}/history` keep answering for any height — `body_height` stays 1,
+and nothing answers 410. What stays in memory is every header and one
+transaction-index entry per transaction; the transactions of old blocks do not.
+Startup replays the log one block at a time, so the peak memory is the window,
+not the chain.
+
+`/info`'s `offload` object and the `dnas_cold_reads_total`, `dnas_cold_cache_hits_total` and
+`dnas_cold_read_errors_total` series in `/metrics` show how often a request had to go to
+disk: reads climbing while cache hits do not means the window is too small for
+what the node serves. Endpoints that walk many blocks (`/series`, a wide
+`/chainstats`, large `/chain` pages) read every cold block they cover, so they are
+the ones to watch.
+
+Three rules:
+
+- **`-offload` and `-prune` are exclusive.** Pruning rewrites the log down to
+  header-only records, which is what a cold read depends on; the node refuses
+  both together at startup.
+- **The window has a floor of 132**, above `MaxReorgDepth`, like `-prune`'s — a
+  reorg replays the bodies it disconnects, so those must be in memory.
+- **A snapshot below the window is refused (410).** The undo history needed to
+  rebuild the state at an old height is not kept, and `/snapshot/{h}` says so
+  rather than returning the state of some other height.
+
+It works with `-diskstate` (accounts in a file as well) and with a store a node
+fast-synced into (the header-only prefix stays header-only; only bodies that exist
+are read back).
+
 ## 8d10. A node's identity is not its wallet
 
 A node proves itself to peers with an Ed25519 key and sends the **public** key in
@@ -1053,7 +1113,7 @@ Use `-quiet` to print only the findings.
 
 ## 8d20. Dashboards and alerts
 
-`GET /metrics` exports 63 Prometheus series. A dashboard with sixty series and no
+`GET /metrics` exports 67 Prometheus series. A dashboard with sixty series and no
 alerting is a dashboard nobody opens, so [scripts/monitoring/](scripts/monitoring/)
 ships both.
 
@@ -1067,7 +1127,7 @@ ships both.
 # Grafana → Dashboards → Import → scripts/monitoring/grafana-dashboard.json
 ```
 
-The 15 alert rules are failure modes this project actually hit rather than
+The 16 alert rules are failure modes this project actually hit rather than
 imagined — `DnasReorgRefused`, `DnasSupplyNotConserved`,
 `DnasOutboundConcentrated` (all outbound peers in one /16, which a peer *count*
 cannot tell you), `DnasWebhookEventsDropped`.
@@ -1396,9 +1456,11 @@ produce signatures a node rejects.
   matches the tip and rebuilt when it does not), `chain.db.state` (the state
   snapshot a pruned store reopens from) and, only while a reorg is being
   written, `chain.db.reorg` + `chain.db.reorg.commit` — leave those two alone:
-  the next start uses them to finish the reorg.
-- `peers.json`, `bans.json`, `mempool.json`, `reorgs.json`, `shares.json`,
-  `pool.json` — soft state written beside `chain.db` on graceful shutdown and
+  the next start uses them to finish the reorg. `chain.db.trie` (the
+  `-triecache` file) and `chain.db.compact` (a compaction being staged) are the
+  other two; both are derived and safe to delete with the node stopped.
+- `peers.json`, `addrs.json`, `bans.json`, `mempool.json`, `reorgs.json`,
+  `shares.json`, `pool.json` — soft state written beside `chain.db` on graceful shutdown and
   reloaded on start, so a restart resumes warm. The chain
   stays authoritative; these are conveniences (re-learned from peers if lost).
 - `spvwallet.json` and `spvheaders.json` / `<wallet>.headers` — a light wallet's

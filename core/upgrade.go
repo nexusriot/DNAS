@@ -180,20 +180,26 @@ const UpgradeHistoryRoot = "historyroot"
 // existing chain replays under the old formula below the activation height.
 const UpgradeByteBaseFee = "bytebasefee"
 
-// UpgradeCanonicalWitness, once active, requires a script spend's predicate
-// and witness items to be lowercase hex.
+// UpgradeCanonicalWitness is retained so a configuration that names it still
+// loads, and it no longer does anything: a script spend has exactly one id at
+// every height, whether or not it is scheduled.
 //
-// Hex decodes case-insensitively, so "ab" and "AB" are the same witness to the
-// script VM, but the transaction id hashes the text — and the witness is not
-// covered by the signature, because it contains the signature. Anyone relaying
-// a script spend could therefore flip the case of a witness item and get a
-// second, equally valid transaction with a different id. The mempool has
-// refused such copies as relay policy since the review pass; this makes it a
-// rule a miner cannot ignore either, so a script spend has exactly one id.
+// It existed to close a malleability. Hex decodes case-insensitively, so "ab"
+// and "AB" are the same witness to the script VM, but the transaction id
+// hashed the TEXT, and the witness is not covered by the signature (it
+// contains it). A relay could flip the case of one item and produce a second,
+// equally valid transaction with a different id. The mempool refused such
+// copies as policy, and this upgrade made it a rule a miner could not ignore.
 //
-// It is a tightening: a block that includes a non-canonical script spend is
-// invalid from the activation height on. Every wallet here already writes
-// lowercase, and below the height an existing chain replays unchanged.
+// A transaction now holds its keys, signatures and witness as bytes (HexBytes,
+// hexbytes.go) and derives the text from them, always lowercase. A witness has
+// no second spelling to mutate, so the rule is enforced by the type for every
+// block and every relay, and there is nothing left for a height to switch on.
+//
+// The one thing this gives up is a replay guarantee for a chain that already
+// contains a script spend written in upper case from before the upgrade: its
+// txid was computed over that text and the same transaction now hashes over
+// lowercase. No wallet in this repository writes upper case.
 const UpgradeCanonicalWitness = "canonicalwitness"
 
 var (

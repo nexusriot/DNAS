@@ -44,7 +44,7 @@ func TestMempoolAndConsensusAgreeOnInvalidTxs(t *testing.T) {
 			Fee: testFee, Issue: &AssetIssue{Ticker: "GOLD", Supply: 0},
 		}},
 		{"single-key tx carrying multisig signatures", Transaction{
-			To: bob.Address(), Amount: 1000, Fee: testFee, Signatures: []string{"deadbeef"},
+			To: bob.Address(), Amount: 1000, Fee: testFee, Signatures: []HexBytes{MustHex("deadbeef")},
 		}},
 	}
 
@@ -147,8 +147,8 @@ func TestCoinbaseShapeIsPinned(t *testing.T) {
 		{"nonzero fee", func(cb *Transaction) { cb.Fee = 1 }},
 		{"carries a nonce", func(cb *Transaction) { cb.Nonce = 1 }},
 		{"carries an asset", func(cb *Transaction) { cb.Issue = &AssetIssue{Ticker: "GOLD", Supply: 1} }},
-		{"carries a signature", func(cb *Transaction) { cb.Signature = "deadbeef" }},
-		{"carries a script", func(cb *Transaction) { cb.HTLC = &HTLCScript{Hash: "00"} }},
+		{"carries a signature", func(cb *Transaction) { cb.Signature = MustHex("deadbeef") }},
+		{"carries a script", func(cb *Transaction) { cb.HTLC = &HTLCScript{Hash: MustHex("00")} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

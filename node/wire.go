@@ -261,7 +261,7 @@ const (
 	fBlock
 	fTxs
 	fBlocks
-	fChain
+	_ // was fChain: the retired whole-chain message. The slot stays so later tags keep their values.
 	fHeaders
 	fLocator
 	fHashes
@@ -332,10 +332,6 @@ func encodeMessageBinary(m Message) []byte {
 	if len(m.Blocks) > 0 {
 		w.field(fBlocks)
 		w.blocks(m.Blocks)
-	}
-	if len(m.Chain) > 0 {
-		w.field(fChain)
-		w.blocks(m.Chain)
 	}
 	if len(m.Headers) > 0 {
 		w.field(fHeaders)
@@ -453,12 +449,6 @@ func decodeMessageBinary(data []byte, m *Message) error {
 				return err
 			}
 			m.Blocks = bs
-		case fChain:
-			bs, err := r.blocks()
-			if err != nil {
-				return err
-			}
-			m.Chain = bs
 		case fHeaders:
 			n := r.count()
 			if r.err != nil {

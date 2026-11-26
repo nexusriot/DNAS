@@ -3,6 +3,7 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -29,7 +30,7 @@ func nftChain(t *testing.T, issuer *wallet.Wallet) (*Blockchain, *Mempool) {
 func issueNFT(t *testing.T, w *wallet.Wallet, ticker, meta string, nonce uint64) Transaction {
 	t.Helper()
 	tx := Transaction{From: w.Address(), Fee: testFee, Nonce: nonce,
-		Issue: &AssetIssue{Ticker: ticker, Supply: 1, Metadata: meta}}
+		Issue: &AssetIssue{Ticker: ticker, Supply: 1, Metadata: MustHex(meta)}}
 	if err := tx.Sign(w); err != nil {
 		t.Fatal(err)
 	}
@@ -146,10 +147,8 @@ func TestNonFungibleIssuanceValidation(t *testing.T) {
 	bc, _ := nftChain(t, alice)
 
 	for name, issue := range map[string]*AssetIssue{
-		"supply above one":   {Ticker: "X", Supply: 2, Metadata: metaHash("x")},
-		"metadata too short": {Ticker: "X", Supply: 1, Metadata: "abcd"},
-		"metadata not hex":   {Ticker: "X", Supply: 1, Metadata: strings.Repeat("z", 64)},
-		"metadata uppercase": {Ticker: "X", Supply: 1, Metadata: strings.ToUpper(metaHash("x"))},
+		"supply above one":   {Ticker: "X", Supply: 2, Metadata: MustHex(metaHash("x"))},
+		"metadata too short": {Ticker: "X", Supply: 1, Metadata: MustHex("abcd")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tx := Transaction{From: alice.Address(), Fee: testFee, Nonce: 0, Issue: issue}
@@ -160,6 +159,28 @@ func TestNonFungibleIssuanceValidation(t *testing.T) {
 				t.Fatal("an invalid non-fungible issuance was accepted")
 			}
 		})
+	}
+}
+
+// Metadata that is not hex, or is upper-case hex, can no longer be represented
+// in a transaction: the former is refused when it is decoded, the latter decodes
+// to the same bytes as the lowercase digest (and so the same txid), so there is
+// no second spelling of one commitment to reject.
+func TestNonFungibleMetadataSpellingsAreResolvedByDecoding(t *testing.T) {
+	var a AssetIssue
+	bad := `{"ticker":"X","supply":1,"metadata":"` + strings.Repeat("z", 64) + `"}`
+	if err := json.Unmarshal([]byte(bad), &a); err == nil {
+		t.Fatal("non-hex metadata was decoded")
+	}
+	var lo, up AssetIssue
+	if err := json.Unmarshal([]byte(`{"ticker":"X","supply":1,"metadata":"`+metaHash("x")+`"}`), &lo); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"ticker":"X","supply":1,"metadata":"`+strings.ToUpper(metaHash("x"))+`"}`), &up); err != nil {
+		t.Fatalf("upper-case metadata refused at decode: %v", err)
+	}
+	if !lo.Metadata.Equal(up.Metadata) {
+		t.Fatal("upper- and lower-case metadata decoded to different bytes")
 	}
 }
 
@@ -196,7 +217,7 @@ func TestFungibleIssuanceEncodingUnchangedByNFTField(t *testing.T) {
 	// And a token WITH metadata must hash differently, or the commitment is not
 	// actually signed.
 	nft := plain
-	nft.Issue = &AssetIssue{Ticker: "GOLD", Supply: 1, Metadata: metaHash("x")}
+	nft.Issue = &AssetIssue{Ticker: "GOLD", Supply: 1, Metadata: MustHex(metaHash("x"))}
 	if nft.Hash() == before {
 		t.Fatal("the metadata is not covered by the transaction id")
 	}

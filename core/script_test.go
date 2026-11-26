@@ -18,14 +18,14 @@ func scriptSpend(t *testing.T, scriptHex, to string, amount, fee, nonce uint64) 
 		t.Fatal(err)
 	}
 	return Transaction{From: addr, To: to, Amount: amount, Fee: fee, Nonce: nonce,
-		Script: &ScriptAuth{Script: scriptHex}}
+		Script: &ScriptAuth{Script: MustHex(scriptHex)}}
 }
 
 // signFor returns the hex signature a key makes over a transaction's signing
 // preimage — the same bytes every other authorization shape signs.
-func signFor(t *testing.T, w *wallet.Wallet, tx Transaction) string {
+func signFor(t *testing.T, w *wallet.Wallet, tx Transaction) HexBytes {
 	t.Helper()
-	return w.Sign(tx.signingBytes())
+	return w.SignRaw(tx.signingBytes())
 }
 
 func pubHex(w *wallet.Wallet) string { return w.PublicKeyHex() }
@@ -37,7 +37,7 @@ func TestScriptPayToPubKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, alice, tx)}
+	tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
 
 	if err := tx.VerifySignature(); err != nil {
 		t.Fatalf("a correctly signed script spend was rejected: %v", err)
@@ -45,7 +45,7 @@ func TestScriptPayToPubKey(t *testing.T) {
 	// The wrong key must not do.
 	mallory, _ := wallet.New()
 	bad := tx
-	bad.Script = &ScriptAuth{Script: script, Args: []string{signFor(t, mallory, tx)}}
+	bad.Script = &ScriptAuth{Script: MustHex(script), Args: []HexBytes{signFor(t, mallory, tx)}}
 	if err := bad.VerifySignature(); err == nil {
 		t.Fatal("a spend signed by the wrong key was accepted")
 	}
@@ -61,8 +61,8 @@ func TestScriptMustHashToTheSenderAddress(t *testing.T) {
 
 	tx := scriptSpend(t, real, "dnasto", Coin, testFee, 0)
 	// Keep alice's address, present mallory's predicate, sign with mallory.
-	tx.Script = &ScriptAuth{Script: swapped}
-	tx.Script.Args = []string{signFor(t, mallory, tx)}
+	tx.Script = &ScriptAuth{Script: MustHex(swapped)}
+	tx.Script.Args = []HexBytes{signFor(t, mallory, tx)}
 	if err := tx.VerifySignature(); err == nil {
 		t.Fatal("a substituted predicate was accepted for someone else's address")
 	}
@@ -78,14 +78,14 @@ func TestScriptMultisigRequiresDistinctSigners(t *testing.T) {
 	}
 
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, b, tx), signFor(t, a, tx)}
+	tx.Script.Args = []HexBytes{signFor(t, b, tx), signFor(t, a, tx)}
 	if err := tx.VerifySignature(); err != nil {
 		t.Fatalf("a valid 2-of-3 was rejected: %v", err)
 	}
 
 	// The classic bug: one signature counted twice to meet the threshold.
 	dup := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	dup.Script.Args = []string{signFor(t, a, dup), signFor(t, a, dup)}
+	dup.Script.Args = []HexBytes{signFor(t, a, dup), signFor(t, a, dup)}
 	if err := dup.VerifySignature(); err == nil {
 		t.Fatal("one signature satisfied a 2-of-3 by being counted twice")
 	}
@@ -93,7 +93,7 @@ func TestScriptMultisigRequiresDistinctSigners(t *testing.T) {
 	// A non-member cannot contribute.
 	outsider, _ := wallet.New()
 	out := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	out.Script.Args = []string{signFor(t, outsider, out), signFor(t, a, out)}
+	out.Script.Args = []HexBytes{signFor(t, outsider, out), signFor(t, a, out)}
 	if err := out.VerifySignature(); err == nil {
 		t.Fatal("a non-member's signature counted toward the threshold")
 	}
@@ -108,7 +108,7 @@ func TestScriptTimeLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, alice, tx)}
+	tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
 
 	// Authorization passes: the signature is good.
 	if err := tx.VerifySignature(); err != nil {
@@ -142,10 +142,10 @@ func TestScriptHTLCBothBranches(t *testing.T) {
 
 	// Claim: reveal the preimage, sign as the recipient, select the first arm.
 	claim := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	claim.Script.Args = []string{
+	claim.Script.Args = []HexBytes{
 		signFor(t, recipient, claim),
-		hex.EncodeToString(preimage), // above the signature: OP_SHA256 takes the top
-		"01",                         // branch selector, supplied by the spender
+		MustHex(hex.EncodeToString(preimage)), // above the signature: OP_SHA256 takes the top
+		MustHex("01"),                         // branch selector, supplied by the spender
 	}
 	if err := claim.VerifySignature(); err != nil {
 		t.Fatalf("the claim branch was rejected: %v", err)
@@ -156,10 +156,10 @@ func TestScriptHTLCBothBranches(t *testing.T) {
 
 	// A wrong preimage must not claim it.
 	bad := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	bad.Script.Args = []string{
+	bad.Script.Args = []HexBytes{
 		signFor(t, recipient, bad),
-		hex.EncodeToString([]byte("not the secret")),
-		"01",
+		MustHex(hex.EncodeToString([]byte("not the secret"))),
+		MustHex("01"),
 	}
 	if err := bad.VerifySignature(); err == nil {
 		t.Fatal("a wrong preimage claimed the contract")
@@ -167,7 +167,7 @@ func TestScriptHTLCBothBranches(t *testing.T) {
 
 	// Refund: the sender's signature, second arm, and only from the timeout.
 	refund := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	refund.Script.Args = []string{signFor(t, sender, refund), ""}
+	refund.Script.Args = []HexBytes{signFor(t, sender, refund), nil}
 	if err := refund.VerifySignature(); err != nil {
 		t.Fatalf("the refund branch was rejected: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestScriptHTLCBothBranches(t *testing.T) {
 
 	// And the recipient must not be able to take the refund branch.
 	steal := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	steal.Script.Args = []string{signFor(t, recipient, steal), ""}
+	steal.Script.Args = []HexBytes{signFor(t, recipient, steal), nil}
 	if err := steal.VerifySignature(); err == nil {
 		t.Fatal("the recipient took the sender's refund branch")
 	}
@@ -196,7 +196,7 @@ func TestScriptVaultBothKeys(t *testing.T) {
 	}
 
 	coldSpend := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	coldSpend.Script.Args = []string{signFor(t, cold, coldSpend), "01"}
+	coldSpend.Script.Args = []HexBytes{signFor(t, cold, coldSpend), MustHex("01")}
 	if err := coldSpend.VerifySignature(); err != nil {
 		t.Fatalf("the cold key was refused: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestScriptVaultBothKeys(t *testing.T) {
 	}
 
 	hotSpend := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	hotSpend.Script.Args = []string{signFor(t, hot, hotSpend), ""}
+	hotSpend.Script.Args = []HexBytes{signFor(t, hot, hotSpend), nil}
 	if err := hotSpend.VerifySignature(); err != nil {
 		t.Fatalf("the hot key was refused: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestWitnessIsNeverExecuted(t *testing.T) {
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
 	// A witness item whose bytes spell OP_TRUE OP_TRUE. If it were executed,
 	// the stack would end truthy without any signature.
-	tx.Script.Args = []string{hex.EncodeToString([]byte{opTrue, opTrue})}
+	tx.Script.Args = []HexBytes{MustHex(hex.EncodeToString([]byte{opTrue, opTrue}))}
 	if err := tx.VerifySignature(); err == nil {
 		t.Fatal("a witness of opcodes authorized a spend")
 	}
@@ -238,7 +238,7 @@ func TestScriptMustLeaveACleanStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, alice, tx)}
+	tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
 	if err := tx.VerifySignature(); err == nil {
 		t.Fatal("a script that left two items on the stack was accepted")
 	}
@@ -265,7 +265,7 @@ func TestScriptVMRejectsMalformedPrograms(t *testing.T) {
 				return // rejected before it could run, which is also correct
 			}
 			tx := Transaction{From: addr, To: "dnasto", Amount: Coin, Fee: testFee,
-				Script: &ScriptAuth{Script: scriptHex}}
+				Script: &ScriptAuth{Script: MustHex(scriptHex)}}
 			if err := tx.VerifySignature(); err == nil {
 				t.Fatalf("%s was accepted", name)
 			}
@@ -293,7 +293,7 @@ func TestScriptLimitsAreEnforced(t *testing.T) {
 	}
 	addr, _ := ScriptAddress(scriptHex)
 	tx := Transaction{From: addr, To: "dnasto", Amount: Coin, Fee: testFee,
-		Script: &ScriptAuth{Script: scriptHex}}
+		Script: &ScriptAuth{Script: MustHex(scriptHex)}}
 	if err := tx.VerifySignature(); err == nil {
 		t.Fatal("a script that overflowed the stack was accepted")
 	}
@@ -301,12 +301,12 @@ func TestScriptLimitsAreEnforced(t *testing.T) {
 	// Too many witness items.
 	simple, _ := ScriptPayToPubKey(strings.Repeat("aa", 32))
 	a2, _ := ScriptAddress(simple)
-	args := make([]string, MaxScriptWitness+1)
+	args := make([]HexBytes, MaxScriptWitness+1)
 	for i := range args {
-		args[i] = "01"
+		args[i] = MustHex("01")
 	}
 	tx2 := Transaction{From: a2, To: "dnasto", Amount: Coin, Fee: testFee,
-		Script: &ScriptAuth{Script: simple, Args: args}}
+		Script: &ScriptAuth{Script: MustHex(simple), Args: args}}
 	if err := tx2.VerifySignature(); err == nil {
 		t.Fatal("an oversized witness was accepted")
 	}
@@ -340,8 +340,8 @@ func TestScriptSpendOnChain(t *testing.T) {
 
 	// Spend from it.
 	spend := Transaction{From: scriptAddr, To: dest.Address(), Amount: 5 * Coin,
-		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: script}}
-	spend.Script.Args = []string{signFor(t, alice, spend)}
+		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: MustHex(script)}}
+	spend.Script.Args = []HexBytes{signFor(t, alice, spend)}
 	mustAdd(t, bc, mineOn(t, bc, funder.Address(), []Transaction{spend}))
 
 	if got := bc.Account(dest.Address()).Balance; got != 5*Coin {
@@ -368,8 +368,8 @@ func TestScriptHeightEnforcedByConsensus(t *testing.T) {
 		[]Transaction{signedTx(t, funder, scriptAddr, 20*Coin, testFee, 0)}))
 
 	spend := Transaction{From: scriptAddr, To: "dnasto", Amount: Coin,
-		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: script}}
-	spend.Script.Args = []string{signFor(t, alice, spend)}
+		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: MustHex(script)}}
+	spend.Script.Args = []HexBytes{signFor(t, alice, spend)}
 
 	if err := bc.AddBlock(mineOn(t, bc, funder.Address(), []Transaction{spend})); err == nil {
 		t.Fatal("a time-locked script spend was accepted far below its height")
@@ -392,8 +392,8 @@ func TestScriptRejectedBeforeActivation(t *testing.T) {
 		[]Transaction{signedTx(t, funder, scriptAddr, 20*Coin, testFee, 0)}))
 
 	spend := Transaction{From: scriptAddr, To: "dnasto", Amount: Coin,
-		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: script}}
-	spend.Script.Args = []string{signFor(t, alice, spend)}
+		Fee: testFee, Nonce: 0, Script: &ScriptAuth{Script: MustHex(script)}}
+	spend.Script.Args = []HexBytes{signFor(t, alice, spend)}
 	if err := bc.AddBlock(mineOn(t, bc, funder.Address(), []Transaction{spend})); err == nil {
 		t.Fatal("a script spend was accepted before its upgrade activated")
 	}
@@ -416,11 +416,11 @@ func TestWitnessIsCoveredByTheTxid(t *testing.T) {
 	alice, _ := wallet.New()
 	script, _ := ScriptPayToPubKey(pubHex(alice))
 	tx := scriptSpend(t, script, "dnasto", Coin, testFee, 0)
-	tx.Script.Args = []string{signFor(t, alice, tx)}
+	tx.Script.Args = []HexBytes{signFor(t, alice, tx)}
 	with := tx.Hash()
 
 	stripped := tx
-	stripped.Script = &ScriptAuth{Script: script}
+	stripped.Script = &ScriptAuth{Script: MustHex(script)}
 	if stripped.Hash() == with {
 		t.Fatal("removing the witness did not change the transaction id")
 	}

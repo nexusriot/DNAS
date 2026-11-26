@@ -35,6 +35,17 @@ func VaultAddress(hotHex, coldHex string, unlock uint64) (string, error) {
 	if err != nil || len(cold) != ed25519.PublicKeySize {
 		return "", errors.New("bad cold public key")
 	}
+	return VaultAddressRaw(hot, cold, unlock)
+}
+
+// VaultAddressRaw is VaultAddress over raw public keys.
+func VaultAddressRaw(hot, cold []byte, unlock uint64) (string, error) {
+	if len(hot) != ed25519.PublicKeySize {
+		return "", errors.New("bad hot public key")
+	}
+	if len(cold) != ed25519.PublicKeySize {
+		return "", errors.New("bad cold public key")
+	}
 	// Two distinct keys, or the vault is just a slower single-key account with a
 	// confusing name: one key holding both roles can always spend immediately.
 	// Compared as KEYS, not as text: hex is case-insensitive, so "ab…" and

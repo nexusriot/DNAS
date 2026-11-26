@@ -61,7 +61,7 @@ func (bc *Blockchain) indexBlockAssetsLocked(b Block) {
 			ID: id, Ticker: tx.Issue.Ticker, Issuer: tx.From,
 			Supply: tx.Issue.Supply, Issued: tx.Issue.Supply,
 			Height: b.Index, TxHash: tx.Hash(),
-			Metadata: tx.Issue.Metadata, NonFungible: tx.Issue.IsNonFungible(),
+			Metadata: tx.Issue.Metadata.String(), NonFungible: tx.Issue.IsNonFungible(),
 		}
 	}
 	// Mints and burns move the total the registry reports. Applied after the
@@ -137,7 +137,7 @@ func buildAssetIndex(blocks []Block) map[string]AssetInfo {
 				ID: id, Ticker: tx.Issue.Ticker, Issuer: tx.From,
 				Supply: tx.Issue.Supply, Issued: tx.Issue.Supply,
 				Height: b.Index, TxHash: tx.Hash(),
-				Metadata: tx.Issue.Metadata, NonFungible: tx.Issue.IsNonFungible(),
+				Metadata: tx.Issue.Metadata.String(), NonFungible: tx.Issue.IsNonFungible(),
 			}
 		}
 		// Mints and burns move the total, exactly as the incremental path

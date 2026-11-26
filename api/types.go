@@ -54,6 +54,9 @@ type InfoResponse struct {
 	Store        core.StoreStats `json:"store"`
 	PruneKeep    uint64          `json:"prune_keep"`
 	PrunedBodies uint64          `json:"pruned_bodies"`
+	// Offload reports the resident-body window of a node that keeps old bodies
+	// in its block log instead of in memory (zero value when off).
+	Offload core.OffloadStats `json:"offload"`
 
 	// FilterRoot and HistoryRoot are the tip's scheduled header commitments.
 	// Empty when the corresponding upgrade is not active, which is also how a

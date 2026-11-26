@@ -299,6 +299,30 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   writes the ledger through the `StateDB` interface (`statedb.go`), so the ledger
   can live on disk with `-diskstate` (`diskstate.go`) rather than in a resident
   map.
+- `hexbytes.go` — `HexBytes`, the `[]byte` a transaction holds its keys,
+  signatures, preimage and scripts in: lowercase hex *text* in JSON, raw bytes
+  everywhere else. `ParseHex`/`MustHex`, `String`, `Equal`, `Clone`. The JSON
+  surface and the consensus encoding (`codec.go` hashes the hex text via
+  `cbuf.hexstr`) are unchanged, so every txid and size is what it was; upper-case
+  hex decodes to the same bytes, which is why a script witness has one spelling.
+  The store codec writes/reads these fields with `hexb`/`hexbs` (reads copy out of
+  the record buffer so a field never pins a whole block).
+- `offload.go` — `EnableOffload(keep)` / `OpenWith(path, OpenOptions{Offload})`:
+  keep the last `keep` bodies in memory and read older ones back from the block
+  log through `bodyLocked` (a positioned read behind a 64-entry LRU, checked
+  against the header's hash). Every body reader goes through that accessor
+  (`BlockAt`, `BlocksRange`, `FindTx`/`FindTxProof`, filters, the address index,
+  `Stats`/`Series`, `Blocks`, `Save`). `coldTo` is the first height with a
+  resident body and `goneBelow` the prefix with no body anywhere, so
+  `BodyHeight`/`HasBody` stay truthful. Opening streams the log
+  (`openStoreFileSink`) so the peak is the window. Exclusive with pruning;
+  `OffloadStats` reports reads, hits and errors.
+- `snapshotstore.go` — `CreateFromSnapshot(path, snapshot, headers, recent)`:
+  `NewFromSnapshotWithBodies` that also writes the store (state sidecar first,
+  staged log renamed in last) and returns the chain attached to it, so
+  `dnas fastsync -db` leaves a store `dnas node` opens through the pruned-store
+  path. `SnapshotAtChecked`/`ErrSnapshotTooOld` (in `snapshot.go`) refuse a
+  height below `undoFloor` rather than rolling back through discarded undo logs.
 - `prune.go` — `-prune` drops old bodies from memory AND, via compaction, from
   disk. Because a header-only store cannot rebuild balances, a verified state
   snapshot is written beside it (`chain.db.state`) and `Open` bootstraps from it

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -53,12 +54,12 @@ type Transaction struct {
 	Name *NameOp `json:"name,omitempty"`
 
 	// Single-signature authorization.
-	PubKey    string `json:"pubkey,omitempty"`
-	Signature string `json:"signature,omitempty"`
+	PubKey    HexBytes `json:"pubkey,omitempty"`
+	Signature HexBytes `json:"signature,omitempty"`
 
 	// M-of-N multisig authorization (mutually exclusive with PubKey/Signature).
 	Multisig   *MultisigScript `json:"multisig,omitempty"`
-	Signatures []string        `json:"signatures,omitempty"`
+	Signatures []HexBytes      `json:"signatures,omitempty"`
 
 	// Script authorization: when set, From is the address derived from the
 	// predicate, and the witness must satisfy it (see script.go). This is the
@@ -69,7 +70,7 @@ type Transaction struct {
 	// script and the spend is either a claim (Preimage revealed + recipient's
 	// Signature) or a refund (sender's Signature, valid only from Timeout on).
 	HTLC     *HTLCScript `json:"htlc,omitempty"`
-	Preimage string      `json:"preimage,omitempty"` // hex; present on the claim path
+	Preimage HexBytes    `json:"preimage,omitempty"` // present on the claim path
 
 	// Time-delayed vault authorization: when set, From is the hash of this script
 	// and the spend is either by the cold (recovery) key at any height, or by the
@@ -86,9 +87,9 @@ type Transaction struct {
 	// transaction unrepeatable, and the sponsor's signature covers the sender and
 	// that nonce, so a sponsorship cannot be lifted onto a different transfer or
 	// replayed once the nonce is spent.
-	FeePayer       string `json:"fee_payer,omitempty"`
-	FeePayerPubKey string `json:"fee_payer_pubkey,omitempty"`
-	FeePayerSig    string `json:"fee_payer_sig,omitempty"`
+	FeePayer       string   `json:"fee_payer,omitempty"`
+	FeePayerPubKey HexBytes `json:"fee_payer_pubkey,omitempty"`
+	FeePayerSig    HexBytes `json:"fee_payer_sig,omitempty"`
 }
 
 // VaultScript defines a time-delayed vault account. Coin held at its address can
@@ -96,9 +97,9 @@ type Transaction struct {
 // once the chain reaches Unlock (the warm day-to-day key). See
 // wallet.VaultAddress for what the delay buys.
 type VaultScript struct {
-	Hot    string `json:"hot"`    // public key that may spend from Unlock on
-	Cold   string `json:"cold"`   // recovery public key that may spend at any height
-	Unlock uint64 `json:"unlock"` // height at/after which the hot key's path opens
+	Hot    HexBytes `json:"hot"`    // public key that may spend from Unlock on
+	Cold   HexBytes `json:"cold"`   // recovery public key that may spend at any height
+	Unlock uint64   `json:"unlock"` // height at/after which the hot key's path opens
 }
 
 // Output is one recipient of a multi-recipient transfer. Paying N people with N
@@ -153,8 +154,8 @@ func (t Transaction) coinAmounts() []uint64 {
 // MultisigScript defines an M-of-N multisig account: any Threshold of the listed
 // public keys must sign. The From address is the hash of this script.
 type MultisigScript struct {
-	Threshold int      `json:"threshold"`
-	PubKeys   []string `json:"pubkeys"`
+	Threshold int        `json:"threshold"`
+	PubKeys   []HexBytes `json:"pubkeys"`
 }
 
 // HTLCScript defines a hash-time-locked contract account. Coins sent to its
@@ -168,10 +169,10 @@ type MultisigScript struct {
 //     reaches Timeout, letting the sender reclaim coins the recipient never
 //     claimed.
 type HTLCScript struct {
-	Hash      string `json:"hash"`      // sha256(preimage), hex
-	Recipient string `json:"recipient"` // public key that can claim with the preimage
-	Sender    string `json:"sender"`    // public key that can refund after Timeout
-	Timeout   uint64 `json:"timeout"`   // height at/after which the refund path opens
+	Hash      HexBytes `json:"hash"`      // sha256(preimage)
+	Recipient HexBytes `json:"recipient"` // public key that can claim with the preimage
+	Sender    HexBytes `json:"sender"`    // public key that can refund after Timeout
+	Timeout   uint64   `json:"timeout"`   // height at/after which the refund path opens
 }
 
 // CheckTxSanity validates every consensus rule about a non-coinbase transaction
@@ -374,14 +375,14 @@ func (t Transaction) checkAuthShape() error {
 	}
 	switch {
 	case t.IsMultisig():
-		if t.PubKey != "" || t.Signature != "" {
+		if len(t.PubKey) > 0 || len(t.Signature) > 0 {
 			return errors.New("multisig transaction must not carry a single-key signature")
 		}
-		if t.Preimage != "" {
+		if len(t.Preimage) > 0 {
 			return errors.New("multisig transaction must not carry a preimage")
 		}
 	case t.IsHTLC():
-		if t.PubKey != "" {
+		if len(t.PubKey) > 0 {
 			return errors.New("htlc transaction must not carry a public key")
 		}
 		if len(t.Signatures) > 0 {
@@ -391,30 +392,30 @@ func (t Transaction) checkAuthShape() error {
 		// The witness carries every key and signature the predicate needs, so
 		// the single-key and multisig fields must be empty — two places to put
 		// an authorization is two places for them to disagree.
-		if t.PubKey != "" || t.Signature != "" {
+		if len(t.PubKey) > 0 || len(t.Signature) > 0 {
 			return errors.New("script transaction must not carry a single-key signature")
 		}
 		if len(t.Signatures) > 0 {
 			return errors.New("script transaction must not carry multisig signatures")
 		}
-		if t.Preimage != "" {
+		if len(t.Preimage) > 0 {
 			return errors.New("script transaction must not carry a preimage (put it in the witness)")
 		}
 	case t.IsVault():
-		if t.PubKey != "" {
+		if len(t.PubKey) > 0 {
 			return errors.New("vault transaction must not carry a public key")
 		}
 		if len(t.Signatures) > 0 {
 			return errors.New("vault transaction must not carry multisig signatures")
 		}
-		if t.Preimage != "" {
+		if len(t.Preimage) > 0 {
 			return errors.New("vault transaction must not carry a preimage")
 		}
 	default:
 		if len(t.Signatures) > 0 {
 			return errors.New("single-key transaction must not carry multisig signatures")
 		}
-		if t.Preimage != "" {
+		if len(t.Preimage) > 0 {
 			return errors.New("single-key transaction must not carry a preimage")
 		}
 	}
@@ -430,12 +431,12 @@ func (t Transaction) checkAuthShape() error {
 // own fee, spelled in a way two implementations could disagree about.
 func (t Transaction) checkSponsorShape() error {
 	if t.FeePayer == "" {
-		if t.FeePayerPubKey != "" || t.FeePayerSig != "" {
+		if len(t.FeePayerPubKey) > 0 || len(t.FeePayerSig) > 0 {
 			return errors.New("fee sponsor key/signature without a fee payer")
 		}
 		return nil
 	}
-	if t.FeePayerPubKey == "" || t.FeePayerSig == "" {
+	if len(t.FeePayerPubKey) == 0 || len(t.FeePayerSig) == 0 {
 		return errors.New("fee payer without a sponsor key or signature")
 	}
 	if t.FeePayer == t.From {
@@ -466,7 +467,7 @@ func (t Transaction) VaultHotNotReady(height uint64) bool {
 	if t.Vault == nil || height >= t.Vault.Unlock {
 		return false
 	}
-	return !wallet.Verify(t.Vault.Cold, t.Signature, t.signingBytes())
+	return !wallet.VerifyRaw(t.Vault.Cold, t.Signature, t.signingBytes())
 }
 
 // HTLCRefundNotReady reports whether this is an HTLC refund (no preimage) that is
@@ -475,7 +476,7 @@ func (t Transaction) VaultHotNotReady(height uint64) bool {
 // such restriction. Enforced in block application and honoured during mempool
 // selection so the miner never builds a block its own rules would reject.
 func (t Transaction) HTLCRefundNotReady(height uint64) bool {
-	return t.HTLC != nil && t.Preimage == "" && height < t.HTLC.Timeout
+	return t.HTLC != nil && len(t.Preimage) == 0 && height < t.HTLC.Timeout
 }
 
 // IsCoinbase reports whether this is a coinbase (issuance) transaction.
@@ -555,15 +556,15 @@ func (t *Transaction) Sign(w *wallet.Wallet) error {
 	if w.Address() != t.From {
 		return errors.New("wallet does not own sender address")
 	}
-	t.PubKey = w.PublicKeyHex()
-	t.Signature = w.Sign(t.signingBytes())
+	t.PubKey = w.PublicKey()
+	t.Signature = w.SignRaw(t.signingBytes())
 	return nil
 }
 
 // AddSignature appends w's signature over the transaction's signing bytes to a
 // multisig transaction (each of the M required members calls this once).
 func (t *Transaction) AddSignature(w *wallet.Wallet) {
-	t.Signatures = append(t.Signatures, w.Sign(t.signingBytes()))
+	t.Signatures = append(t.Signatures, w.SignRaw(t.signingBytes()))
 }
 
 // VerifySignature validates the transaction's authorization: a single signature
@@ -594,14 +595,14 @@ func (t Transaction) verifySender() error {
 	if t.IsScript() {
 		return t.verifyScript()
 	}
-	derived, err := wallet.AddressFromPubKeyHex(t.PubKey)
+	derived, err := wallet.AddressFromPubKeyRaw(t.PubKey)
 	if err != nil {
 		return fmt.Errorf("bad public key: %w", err)
 	}
 	if derived != t.From {
 		return errors.New("public key does not match sender address")
 	}
-	if !wallet.Verify(t.PubKey, t.Signature, t.signingBytes()) {
+	if !wallet.VerifyRaw(t.PubKey, t.Signature, t.signingBytes()) {
 		return errors.New("invalid signature")
 	}
 	return nil
@@ -616,14 +617,14 @@ func (t Transaction) verifySponsor() error {
 	if !t.IsSponsored() {
 		return nil
 	}
-	derived, err := wallet.AddressFromPubKeyHex(t.FeePayerPubKey)
+	derived, err := wallet.AddressFromPubKeyRaw(t.FeePayerPubKey)
 	if err != nil {
 		return fmt.Errorf("bad fee sponsor public key: %w", err)
 	}
 	if derived != t.FeePayer {
 		return errors.New("fee sponsor public key does not match the fee payer address")
 	}
-	if !wallet.Verify(t.FeePayerPubKey, t.FeePayerSig, t.signingBytes()) {
+	if !wallet.VerifyRaw(t.FeePayerPubKey, t.FeePayerSig, t.signingBytes()) {
 		return errors.New("invalid fee sponsor signature")
 	}
 	return nil
@@ -636,7 +637,7 @@ func (t Transaction) verifySponsor() error {
 // context, exactly as with an HTLC refund.
 func (t Transaction) verifyVault() error {
 	v := t.Vault
-	addr, err := wallet.VaultAddress(v.Hot, v.Cold, v.Unlock)
+	addr, err := wallet.VaultAddressRaw(v.Hot, v.Cold, v.Unlock)
 	if err != nil {
 		return fmt.Errorf("invalid vault script: %w", err)
 	}
@@ -644,7 +645,7 @@ func (t Transaction) verifyVault() error {
 		return errors.New("vault script does not match sender address")
 	}
 	msg := t.signingBytes()
-	if wallet.Verify(v.Cold, t.Signature, msg) || wallet.Verify(v.Hot, t.Signature, msg) {
+	if wallet.VerifyRaw(v.Cold, t.Signature, msg) || wallet.VerifyRaw(v.Hot, t.Signature, msg) {
 		return nil
 	}
 	return errors.New("signature is from neither the vault's hot nor its cold key")
@@ -653,7 +654,7 @@ func (t Transaction) verifyVault() error {
 // SignVault authorizes a vault spend with w, which must hold either the script's
 // cold key (spendable at any height) or its hot key (spendable from Unlock on).
 func (t *Transaction) SignVault(w *wallet.Wallet) {
-	t.Signature = w.Sign(t.signingBytes())
+	t.Signature = w.SignRaw(t.signingBytes())
 }
 
 // SponsorFee attaches a sponsor's authorization: w agrees to pay this exact
@@ -664,8 +665,8 @@ func (t *Transaction) SponsorFee(w *wallet.Wallet) error {
 	if t.FeePayer != w.Address() {
 		return errors.New("wallet is not the transaction's fee payer")
 	}
-	t.FeePayerPubKey = w.PublicKeyHex()
-	t.FeePayerSig = w.Sign(t.signingBytes())
+	t.FeePayerPubKey = w.PublicKey()
+	t.FeePayerSig = w.SignRaw(t.signingBytes())
 	return nil
 }
 
@@ -681,7 +682,7 @@ func (t *Transaction) SponsorFee(w *wallet.Wallet) error {
 // N, the worst case is N² verifications for a bounded, small N.
 func (t Transaction) verifyMultisig() error {
 	ms := t.Multisig
-	addr, err := wallet.MultisigAddress(ms.Threshold, ms.PubKeys)
+	addr, err := wallet.MultisigAddressRaw(ms.Threshold, hexListRaw(ms.PubKeys))
 	if err != nil {
 		return fmt.Errorf("invalid multisig script: %w", err)
 	}
@@ -699,11 +700,11 @@ func (t Transaction) verifyMultisig() error {
 	for _, sig := range t.Signatures {
 		matched := false
 		for _, pk := range ms.PubKeys {
-			if used[pk] {
+			if used[string(pk)] {
 				continue
 			}
-			if wallet.Verify(pk, sig, msg) {
-				used[pk] = true
+			if wallet.VerifyRaw(pk, sig, msg) {
+				used[string(pk)] = true
 				matched = true
 				break
 			}
@@ -726,7 +727,7 @@ func (t Transaction) verifyMultisig() error {
 // signature verification has no height context.
 func (t Transaction) verifyHTLC() error {
 	s := t.HTLC
-	addr, err := wallet.HTLCAddress(s.Hash, s.Recipient, s.Sender, s.Timeout)
+	addr, err := wallet.HTLCAddressRaw(s.Hash, s.Recipient, s.Sender, s.Timeout)
 	if err != nil {
 		return fmt.Errorf("invalid htlc script: %w", err)
 	}
@@ -734,22 +735,18 @@ func (t Transaction) verifyHTLC() error {
 		return errors.New("htlc script does not match sender address")
 	}
 	msg := t.signingBytes()
-	if t.Preimage != "" { // claim branch
-		raw, err := hex.DecodeString(t.Preimage)
-		if err != nil {
-			return errors.New("preimage is not valid hex")
-		}
-		sum := sha256.Sum256(raw)
-		if hex.EncodeToString(sum[:]) != s.Hash {
+	if len(t.Preimage) > 0 { // claim branch
+		sum := sha256.Sum256(t.Preimage)
+		if !bytes.Equal(sum[:], s.Hash) {
 			return errors.New("preimage does not hash to the contract hash")
 		}
-		if !wallet.Verify(s.Recipient, t.Signature, msg) {
+		if !wallet.VerifyRaw(s.Recipient, t.Signature, msg) {
 			return errors.New("invalid recipient signature on htlc claim")
 		}
 		return nil
 	}
 	// refund branch (timeout checked separately at apply time)
-	if !wallet.Verify(s.Sender, t.Signature, msg) {
+	if !wallet.VerifyRaw(s.Sender, t.Signature, msg) {
 		return errors.New("invalid sender signature on htlc refund")
 	}
 	return nil
@@ -758,16 +755,16 @@ func (t Transaction) verifyHTLC() error {
 // SignHTLCClaim authorizes spending an HTLC via the claim branch: it records the
 // preimage and signs with w, which must be the script's Recipient key.
 func (t *Transaction) SignHTLCClaim(w *wallet.Wallet, preimage []byte) {
-	t.Preimage = hex.EncodeToString(preimage)
-	t.Signature = w.Sign(t.signingBytes())
+	t.Preimage = HexBytes(append([]byte(nil), preimage...))
+	t.Signature = w.SignRaw(t.signingBytes())
 }
 
 // SignHTLCRefund authorizes spending an HTLC via the refund branch: it signs with
 // w, which must be the script's Sender key. The spend is only valid once the
 // chain reaches the script's Timeout.
 func (t *Transaction) SignHTLCRefund(w *wallet.Wallet) {
-	t.Preimage = ""
-	t.Signature = w.Sign(t.signingBytes())
+	t.Preimage = nil
+	t.Signature = w.SignRaw(t.signingBytes())
 }
 
 // checkTxAddresses validates every address a transaction names. Gated by

@@ -127,11 +127,15 @@ func (c *channelFile) spendable() uint64 {
 // the 2-of-2, at the fixed nonce, carrying the script so consensus can check the
 // address derives from it.
 func (c *channelFile) channelBase() core.Transaction {
+	keys := make([]core.HexBytes, len(c.PubKeys))
+	for i, k := range c.PubKeys {
+		keys[i] = core.MustHex(k) // validated when the channel file was read
+	}
 	return core.Transaction{
 		From:     c.Address,
 		Fee:      c.Fee,
 		Nonce:    channelNonce,
-		Multisig: &core.MultisigScript{Threshold: 2, PubKeys: c.PubKeys},
+		Multisig: &core.MultisigScript{Threshold: 2, PubKeys: keys},
 	}
 }
 
@@ -266,14 +270,18 @@ func channelFromRefund(tx core.Transaction, mine *wallet.Wallet) (*channelFile, 
 	myPub := mine.PublicKeyHex()
 	member := false
 	for _, k := range tx.Multisig.PubKeys {
-		if k == myPub {
+		if k.String() == myPub {
 			member = true
 		}
 	}
 	if !member {
 		return nil, fmt.Errorf("this key (%s) is not one of the channel's two members", short(myPub))
 	}
-	addr, err := wallet.MultisigAddress(2, tx.Multisig.PubKeys)
+	memberKeys := make([]string, len(tx.Multisig.PubKeys))
+	for i, k := range tx.Multisig.PubKeys {
+		memberKeys[i] = k.String()
+	}
+	addr, err := wallet.MultisigAddress(2, memberKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +293,7 @@ func channelFromRefund(tx core.Transaction, mine *wallet.Wallet) (*channelFile, 
 		return nil, errors.New("this refund pays you, so you are the funder, not the receiver")
 	}
 	return &channelFile{
-		Role: roleReceiver, Address: addr, PubKeys: tx.Multisig.PubKeys,
+		Role: roleReceiver, Address: addr, PubKeys: memberKeys,
 		Funder: funder, Receiver: mine.Address(),
 		Capacity: tx.Outputs[0].Amount + tx.Fee, Fee: tx.Fee, Expiry: tx.LockUntil,
 		Refund: &tx,
@@ -301,8 +309,12 @@ func signChannelTx(tx *core.Transaction, w *wallet.Wallet) error {
 // verifyChannelSignature reports whether `pub` has signed tx.
 func verifyChannelSignature(tx core.Transaction, pub string) bool {
 	msg := tx.SigningMessage()
+	raw, err := core.ParseHex(pub)
+	if err != nil {
+		return false
+	}
 	for _, sig := range tx.Signatures {
-		if wallet.Verify(pub, sig, msg) {
+		if wallet.VerifyRaw(raw, sig, msg) {
 			return true
 		}
 	}

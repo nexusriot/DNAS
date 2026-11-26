@@ -210,7 +210,22 @@ each defence assumes, and what is explicitly out of scope, see
   only the blocks above it — reaching the same cumulative work, balances proven
   rather than trusted. It then checks the API node's filter-header chain against
   every body it validated and, with `-peers`, requires the named peers to serve
-  the same chain.
+  the same chain. With `-db PATH` the verified result is **written to a block
+  store** (header-only below the snapshot, bodies above it, the verified state
+  beside them) that `dnas node -db PATH` opens directly, so a node is
+  fast-synced once rather than on every run.
+- **Bodies off the heap.** `dnas node -offload N` keeps only the last N block
+  bodies in memory and reads older ones back from the block log on demand
+  ([core/offload.go](core/offload.go)), so a node that must keep *serving*
+  history stops paying RAM proportional to the chain. Every header and the
+  transaction index stay resident; startup streams the log, so the peak is the
+  window; bodies, inclusion proofs and compact filters for old blocks are still
+  served (where `-prune` would answer 410). Exclusive with `-prune`.
+- **Keys and signatures are bytes, not hex text.** A transaction holds them as
+  `core.HexBytes` ([core/hexbytes.go](core/hexbytes.go)) — half the memory, no
+  hex decoding in signature checks — while the JSON API, the CLI files and the
+  consensus encoding (so every txid and fee-bearing size) are unchanged. It also
+  means a script witness has one spelling, and so one txid.
 - **External mining, with long polling and shares.** Mining is decoupled from the
   node: `GET /blocktemplate` hands out a candidate block, an external miner
   (`dnas miner`) searches for the winning nonce off-node, and `POST /submitblock`
@@ -337,8 +352,8 @@ each defence assumes, and what is explicitly out of scope, see
   cryptographically identified.
 - **Eclipse & DoS resistance.** Inbound connections are capped in total and
   per-IP-group (/16), so an attacker can't monopolise a node's peer slots without
-  many address ranges; each peer is rate-limited (token bucket) and the expensive
-  whole-chain request is throttled per peer.
+  many address ranges; each peer is rate-limited (token bucket), and no message
+  asks a node for its whole chain — every block-bearing answer is a bounded range.
 - **Ban scoring.** Peers that misbehave accrue ban points and are cut off past a
   threshold: failed handshakes are scored by IP (loopback exempt), and
   post-authentication fraud — a bad header chain, or a block that fails its own
@@ -358,8 +373,9 @@ each defence assumes, and what is explicitly out of scope, see
   headers-first: fetch and PoW-check headers (`getheaders`/`headers`), then
   download bodies by range (`getblocks`/`blocks`). Forks are resolved with a
   **block locator** — the peer finds the last common block, and only the
-  divergent suffix is transferred and applied as a reorg. Whole-chain transfer
-  remains only for deep/pathological forks and initial bootstrap.
+  divergent suffix is transferred and applied as a reorg. A suffix longer than
+  one batch is continued by range ([node/forksync.go](node/forksync.go)); there
+  is no whole-chain transfer.
 - **Sync that cannot silently stall.** Every ranged block request is tracked
   against the peer it went to: a peer that accepts one and never answers is timed
   out, ban-scored and dropped, and its slot goes to someone else — a peer that
@@ -447,6 +463,7 @@ The quickest path is the **Makefile**:
 
 ```sh
 make build          # compile the wasm bundle + dnas + dnas-tui into bin/
+                    # (needs Go 1.26+, the version every go.mod pins)
 make wasm           # just the browser verification bundle (api/wasmdist/)
 make test           # go tests (all modules + tui) + the GUI tests
 make test-race      # the same under the race detector
@@ -530,7 +547,8 @@ go run ./cmd/dnas node -deployments uniquecoinbase:0:1000:5000:144:108 -signalbi
 
 Peers, ban scores, the pending mempool, the reorg log and the pool's share ledger
 and payout window are persisted next to the `-db` file (`peers.json`, `bans.json`,
-`mempool.json`, `reorgs.json`, `shares.json`, `pool.json`) and restored on the
+`mempool.json`, `reorgs.json`, `shares.json`, `pool.json`, and `addrs.json`, the
+address manager's tried/new table) and restored on the
 next start, so a graceful restart resumes warm. The node's **identity** key lands there too
 (`nodekey.json`) — it holds no coin, but it is a private key, so like
 `wallet.json` it is in `.gitignore`. [QUICKSTART §10](QUICKSTART.md) inventories
@@ -549,7 +567,8 @@ free.
 | `-netkey`    | — (open)       | pre-shared key for a **private** net; empty = open/permissionless |
 | `-maxpeers`  | `8`            | maximum outbound peer connections              |
 | `-mempool`   | `5000`         | max pending transactions                       |
-| `-prune`     | off            | keep only this many recent block bodies in memory (raised to a floor of 132, above the reorg depth) |
+| `-prune`     | off            | keep only this many recent block bodies and **discard** the rest (raised to a floor of 132, above the reorg depth) |
+| `-offload`   | off            | keep only this many recent block bodies in **memory**; older ones are read back from the block log on demand (floor 132; exclusive with `-prune`) |
 | `-webhook`   | —              | comma-separated URLs to POST every block/tx event to |
 | `-apirate`   | `20`           | sustained HTTP API requests per second per client (0 disables) |
 | `-apiburst`  | `60`           | API requests allowed back to back per client   |
@@ -644,7 +663,7 @@ go run ./cmd/dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine \
 | GET    | `/block/{index}`  | one full block body (light clients fetch only flagged blocks), by height or block hash; **410** when this node has pruned it |
 | GET    | `/proof/{txhash}` | transaction-inclusion merkle proof (SPV)                      |
 | GET    | `/stateproof/{addr}` | proof of an address's balance/nonce vs the header state root — or, for an address with no account, a proof that it holds **nothing** (`found:false`, still verifiable) |
-| GET    | `/snapshot/{height}` | full account state at a height (fast-sync; `/snapshot/latest`) |
+| GET    | `/snapshot/{height}` | full account state at a height (fast-sync; `/snapshot/latest`); **410** below the undo history a pruning or offloading node has kept |
 | GET    | `/ancestry`       | `?height=N&as_of=M` → proof that block N is an ancestor of M, logarithmic in the distance (needs `historyroot`) |
 | GET    | `/name/{name}`    | resolve a name; `held:false` with no owner means unregistered, with an owner means LAPSED |
 | GET    | `/names`          | every name currently held                                     |
@@ -654,7 +673,7 @@ go run ./cmd/dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine \
 | GET    | `/cfilter/{index}`| one block's compact filter; **410** when the body is pruned (an empty filter would falsely prove absence) |
 | GET    | `/cfheaders`      | the filter-header chain, paged (BIP157-style); **410** below a fast-synced node's snapshot |
 | GET    | `/events`         | Server-Sent Events stream of new blocks / reorgs / mempool txs |
-| GET    | `/metrics`        | Prometheus-format node metrics: height, difficulty, mempool depth/bytes, peers, fees, plus reorgs, orphans, ban scores, hashrate, block intervals, supply, tip age, webhook delivery, and the address manager's eclipse-resistance signals (63 series) |
+| GET    | `/metrics`        | Prometheus-format node metrics: height, difficulty, mempool depth/bytes, peers, fees, plus reorgs, orphans, ban scores, hashrate, block intervals, supply, tip age, webhook delivery, and the address manager's eclipse-resistance signals (67 series) |
 | GET    | `/webhooks`       | webhook delivery counters (sent / failed / dropped / queued)  |
 | POST   | `/send` 🔒        | `{"to","amount","fee","expiry"?,"lock_until"?,"memo"?,"nonce"?}` — signed by the node wallet |
 | POST   | `/tx` 🔒          | submit a fully-signed transaction (plain / multisig / HTLC / vault / fee-sponsored) |
@@ -722,6 +741,8 @@ dnas spv -api localhost:8080 -peers node-a:3000,node-b:3000 scan <address>
 # pin a peer's node identity (its "identity" in /peers): any other key is refused
 dnas spv -api localhost:8080 -peers <pubkey>@node-a:3000,node-b:3000 balance <address>
 dnas fastsync -api localhost:8080 -peers node-a:3000 <address>
+# ...and keep the result: write a store a node can run on
+dnas fastsync -api localhost:8080 -db fast/chain.db && dnas node -db fast/chain.db -peers localhost:3000
 
 # a regtest node mines on demand instead of waiting on the block interval
 dnas node -regtest -api localhost:8080 &
@@ -978,8 +999,9 @@ asset.
   golden consensus vectors ([core/testdata/consensus_vectors.json](core/testdata/consensus_vectors.json),
   checked by [core/vectors_test.go](core/vectors_test.go)) is what a second
   client would be tested against; nothing has been tested against it yet but this one.
-- Locator sync transfers only the divergent suffix for normal forks; genuinely
-  deep or losing forks still fall back to a whole-chain exchange.
+- Locator sync transfers only the divergent suffix, by range, and nothing ever
+  transfers a whole chain. A competing suffix that has not out-worked ours
+  within `maxForkBlocks` (8 batches) is given up on rather than followed further.
 - Recipient checksums are consensus-enforced once the `checkedaddresses` upgrade
   activates; below that height they are a client-side convention, so a buggy
   client could burn coin to a typo. Addresses also have a bech32m spelling with
@@ -1070,10 +1092,10 @@ asset.
 - `/chainstats` is a *reporting* view: the hashrate figure is an estimate over a
   window, and proof-of-work variance means a short window says more about luck
   than about hashpower.
-- Paging bounds the RESPONSE, not always the work: serving a range of
-  filter headers still folds the chain from genesis, because the fold is
-  cumulative. A client that keeps its own verified prefix (which `dnas spv` now
-  does) avoids both.
+- Paging bounds the response and, because the filter-header chain is cached as
+  blocks connect, the work too: serving a range costs the range. A client that
+  keeps its own verified prefix (which `dnas spv` now does) still saves the
+  transfer.
 
 - A payment channel is unidirectional: the balance only moves from funder to
   receiver. A bidirectional one needs revocation and penalty transactions so that

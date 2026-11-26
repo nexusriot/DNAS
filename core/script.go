@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/nexusriot/DNAS/wallet"
 )
@@ -114,11 +113,11 @@ const (
 // multisig and HTLC — so publishing the script is what creates the account,
 // and nobody can attach a different predicate to an address afterwards.
 type ScriptAuth struct {
-	// Script is the hex-encoded predicate.
-	Script string `json:"script"`
-	// Args is the witness, as hex items, pushed onto the stack before the
-	// script runs. They are DATA: never executed.
-	Args []string `json:"args,omitempty"`
+	// Script is the predicate (hex on the JSON surface).
+	Script HexBytes `json:"script"`
+	// Args is the witness, as items pushed onto the stack before the script
+	// runs. They are DATA: never executed.
+	Args []HexBytes `json:"args,omitempty"`
 }
 
 // IsScript reports whether a transaction is script-authorized.
@@ -134,10 +133,16 @@ func ScriptAddress(scriptHex string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("script is not hex: %w", err)
 	}
+	return scriptAddressRaw(raw)
+}
+
+// scriptAddressRaw is ScriptAddress over the predicate's bytes, which is what a
+// transaction holds.
+func scriptAddressRaw(raw []byte) (string, error) {
 	if len(raw) == 0 || len(raw) > MaxScriptBytes {
 		return "", fmt.Errorf("script must be 1..%d bytes, got %d", MaxScriptBytes, len(raw))
 	}
-	return wallet.ScriptAddress(scriptHex)
+	return wallet.ScriptAddressRaw(raw)
 }
 
 // scriptResult is what one execution reports.
@@ -192,17 +197,14 @@ func (t Transaction) evalScript() (scriptResult, error) {
 	}
 	// The script must BE the account. Without this check a spender could
 	// present any predicate they liked for somebody else's address.
-	derived, err := ScriptAddress(t.Script.Script)
+	derived, err := scriptAddressRaw(t.Script.Script)
 	if err != nil {
 		return res, err
 	}
 	if derived != t.From {
 		return res, errors.New("script does not hash to the sender address")
 	}
-	raw, err := hex.DecodeString(t.Script.Script)
-	if err != nil {
-		return res, fmt.Errorf("script is not hex: %w", err)
-	}
+	raw := []byte(t.Script.Script)
 	if len(t.Script.Args) > MaxScriptWitness {
 		return res, fmt.Errorf("witness has %d items, max %d", len(t.Script.Args), MaxScriptWitness)
 	}
@@ -210,10 +212,10 @@ func (t Transaction) evalScript() (scriptResult, error) {
 	vm := &scriptVM{msg: t.signingBytes()}
 	// The witness goes on first, as DATA. Nothing in it is ever executed.
 	for i, a := range t.Script.Args {
-		item, err := hex.DecodeString(a)
-		if err != nil {
-			return res, fmt.Errorf("witness item %d is not hex: %w", i, err)
-		}
+		// A copy, not the transaction's own bytes: the VM owns what is on its
+		// stack, and a transaction another goroutine is reading must not be
+		// reachable through it.
+		item := append([]byte(nil), a...)
 		if len(item) > MaxScriptItemBytes {
 			return res, fmt.Errorf("witness item %d is %d bytes, max %d", i, len(item), MaxScriptItemBytes)
 		}
@@ -618,29 +620,19 @@ func SignScriptWitness(w *wallet.Wallet, tx Transaction) string {
 	return w.Sign(tx.signingBytes())
 }
 
-// canonicalScriptHex is the rule against witness malleability: a script
-// spend's predicate and witness items must be lowercase hex. The mempool applies
-// it always (relay policy); blocks are held to it from UpgradeCanonicalWitness.
+// There is no canonicalScriptHex any more, because there is nothing left for it
+// to check.
 //
-// Hex is case-insensitive when decoded, so "ab" and "AB" are the same witness
-// to the script VM — but the txid hashes the text, and the witness is not
-// covered by the signature (it cannot be: it CONTAINS the signature). So
-// anyone relaying a script spend could flip the case of a witness item and
-// produce a second, equally valid transaction with a different id, which
-// breaks anything that tracks a payment by txid. Every wallet here writes
-// lowercase; refusing anything else at the mempool stops honest nodes from
-// relaying the mutated copy, and the upgrade stops a miner including one.
-func canonicalScriptHex(tx Transaction) error {
-	if tx.Script == nil {
-		return nil
-	}
-	if tx.Script.Script != strings.ToLower(tx.Script.Script) {
-		return errors.New("non-canonical script: hex must be lowercase")
-	}
-	for i, a := range tx.Script.Args {
-		if a != strings.ToLower(a) {
-			return fmt.Errorf("non-canonical witness item %d: hex must be lowercase", i)
-		}
-	}
-	return nil
-}
+// It used to refuse a script spend whose predicate or witness items were not
+// lowercase hex. Hex is case-insensitive when decoded, so "ab" and "AB" were the
+// same witness to the VM, but the txid hashed the TEXT and the witness cannot be
+// covered by the signature inside it — so a relay could flip the case of one
+// item and mint a second, equally valid transaction with a different id.
+//
+// A transaction now holds those fields as bytes (HexBytes), and the text form is
+// derived from them, always lowercase. A witness cannot be spelled two ways
+// because it is not stored as a spelling; whatever case arrives is the same
+// bytes, hashes to the same txid and re-encodes the same. The rule is enforced
+// by the type at every height, which is stronger than UpgradeCanonicalWitness
+// (which only bound blocks from its activation on) and makes that upgrade a
+// no-op that is kept so a configuration naming it still loads.

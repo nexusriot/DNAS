@@ -171,18 +171,52 @@ type Transaction struct {
     Issue            *AssetIssue     // OR mint a new native asset to From (§4)
     AssetOp          *AssetOp        // issuer mints more of / burns an existing asset
     Name             *NameOp         // name-service operation (§5.7)
-    PubKey, Signature string         // single-key authorization (both hex)
+    PubKey, Signature HexBytes        // single-key authorization
     Multisig         *MultisigScript // OR multisig authorization
-    Signatures       []string        // hex
+    Signatures       []HexBytes
     Script           *ScriptAuth     // OR script authorization (§5.6)
     HTLC             *HTLCScript     // OR hash-time-locked-contract authorization
-    Preimage         string          // hex; revealed on the HTLC claim branch
+    Preimage         HexBytes        // revealed on the HTLC claim branch
     Vault            *VaultScript    // OR time-delayed vault authorization (§5.2)
     FeePayer         string          // a third party pays the fee (§5.3)
-    FeePayerPubKey   string          // hex; must derive FeePayer
-    FeePayerSig      string          // hex; the sponsor's signature over the same signing bytes
+    FeePayerPubKey   HexBytes        // must derive FeePayer
+    FeePayerSig      HexBytes        // the sponsor's signature over the same signing bytes
 }
 ```
+
+**Bytes in memory, hex on the surface (`core/hexbytes.go`).** Every key,
+signature, preimage and script in that struct — and inside `MultisigScript`,
+`HTLCScript`, `VaultScript`, `ScriptAuth` and `AssetIssue` — is a `HexBytes`: a
+`[]byte` that is lowercase hex *text* in JSON and raw bytes everywhere else.
+They used to be hex strings, which is what JSON wants and the worst thing for
+everything else: a 32-byte key cost 64 bytes of memory plus a string header,
+every signature check hex-decoded two strings first, and each binary encoder
+had to guess per field whether a string was "really" hex.
+
+Two things are deliberately *not* changed by it, and both are tested
+(`core/hexbytes_test.go`, and the golden vectors pass untouched):
+
+- **JSON.** A `HexBytes` marshals as its hex string (an empty one as `""`) and
+  unmarshals a hex string of either case, so the HTTP API, the CLI's envelope
+  files, the explorer, the TUI and the GUI read and write what they always did.
+- **The consensus encoding.** `core/codec.go` still hashes the hex *text* of
+  these fields (`cbuf.hexstr`), so a txid, a fee-bearing `Size()` and a signing
+  preimage are byte-for-byte what they were. Hashing the raw bytes would be
+  cleaner and would fork every existing chain, which is not a trade a
+  representation change gets to make. The cost is one hex encode per hash.
+
+The store and wire record encodings were already raw bytes for these fields
+(`hexb`/`hexbs` in `core/storecodec.go` write exactly the bytes the string form
+did), so no record version changed and an older peer reads them unchanged. On
+read the bytes are *copied* out of the record buffer: a field that aliased its
+record would keep the whole block alive for as long as one key was.
+
+One consequence is stated rather than discovered. Hex is case-insensitive and
+bytes are not, so a field that arrived as upper-case text now re-encodes as
+lower case. That closes a malleability (below, §5.6) and gives up one replay
+guarantee: a chain that already contains a transaction whose txid was computed
+over upper-case hex would hash differently here. No tool in this repository
+writes upper case.
 
 **Signing.** The signed message (`signingBytes`) covers every consensus-relevant
 field (From/To/Amount/Fee/Nonce/Expiry/LockUntil/AssetID/Issue/Memo, plus Outputs,
@@ -556,11 +590,15 @@ there is no second signing format to drift. The witness itself cannot be
 covered by a signature inside it, so it is covered by the txid instead, which
 the block's merkle root commits once mined.
 
-That leaves the witness's *spelling* open: hex decodes case-insensitively, so
-the same witness written in another case is a valid spend with a different
-txid. The mempool refuses non-lowercase script and witness hex as relay policy,
-and `UpgradeCanonicalWitness` (`-upgrades canonicalwitness:HEIGHT`) makes it a
-block rule, so from its height a script spend has exactly one id.
+That used to leave the witness's *spelling* open: hex decodes
+case-insensitively, so the same witness written in another case was a valid spend
+with a different txid, and a relay could mint a second id for a payment it was
+merely forwarding. The mempool refused non-lowercase hex as policy and
+`UpgradeCanonicalWitness` made it a block rule from a height. A witness is now
+held as bytes (`HexBytes`, §5), so it has no second spelling to mutate: whatever
+case arrives is the same bytes, the same txid and the same block merkle root, at
+every height. `canonicalwitness` is still a known upgrade name so a configuration
+naming it loads, and it does nothing.
 
 [core/scriptbuild.go](core/scriptbuild.go) writes the four hard-coded shapes in
 the language. That is the specification by example, and it is also where the
@@ -1206,10 +1244,10 @@ handshake) only under a total cap (`maxInbound`) and a **per-IP-group cap**
 address ranges to monopolise a victim's inbound peers (an eclipse attack) rather
 than spinning up cheap connections from one host. Loopback is exempt so local
 demos aren't limited. Each peer's read loop runs a **token-bucket rate limiter**
-(`msgRatePerSec`/`msgRateBurst`): a peer that floods messages is dropped. The
-expensive whole-chain request (`MsgGetChain`) is additionally throttled to once
-per `getChainCooldown` per peer. These bound the resource-exhaustion vectors that
-a permissionless network exposes.
+(`msgRatePerSec`/`msgRateBurst`): a peer that floods messages is dropped. No
+message asks a node for its whole chain: every block-bearing answer is a range
+capped at `maxBlocksBatch`. These bound the resource-exhaustion vectors that a
+permissionless network exposes.
 
 **Sync protocol.** New blocks are announced by hash and pulled on demand; catch-up
 is headers-first; forks transfer only the divergent suffix:
@@ -1224,13 +1262,23 @@ is headers-first; forks transfer only the divergent suffix:
 | Compact filters    | `MsgGetCFilters` → `MsgCFilters`, `MsgGetCFHeaders` → `MsgCFHeaders` |
 | Headers-first sync | `MsgGetHeaders` (+ block locator) → `MsgHeaders` |
 | Ranged body sync   | `MsgGetBlocks` → `MsgBlocks` (several ranges in flight, tracked and timed out) |
-| Deep-fork/bootstrap fallback | `MsgGetChain` → `MsgChain`       |
+| Fork suffix past one batch | `MsgGetBlocks` again, for the next range of the same suffix ([node/forksync.go](node/forksync.go)) |
 | Discovery          | `MsgGetPeers` → `MsgPeers`                 |
 
 Fork resolution uses a **block locator** (`Locator` / `LocatorFork`): the peer
 finds the last common block and only the suffix is transferred and applied via
-`ReorgFrom`. Whole-chain exchange (`getchain`) remains only for pathologically
-deep forks and initial bootstrap.
+`ReorgFrom`. There is no whole-chain exchange. `getchain`/`chain` used to be the
+fallback when a suffix was refused or did not win, and it bought almost nothing:
+`ReplaceChain` ran the same fork choice and the same finality guards over the
+same blocks, so a losing suffix lost again and a refused one was refused again —
+after the peer had serialized every block it had into one frame. The single case
+it could win was a suffix longer than one batch whose first batch alone did not
+outweigh the blocks it would discard. That needs more of the suffix, not the
+chain below the fork point, so a losing full batch is now HELD and the next
+range requested from the same peer, bounded by `maxForkBlocks` and
+`maxForkBytes` and only for blocks carrying their own proof of work. A refused
+reorg is counted where the suffix is refused, which is where that accounting
+had to move for a diverged node to stay loud.
 
 **Sync liveness ([node/sync.go](node/sync.go)).** Catch-up used to be purely
 reactive — an announcement triggered headers, headers triggered bodies, bodies
@@ -1398,7 +1446,9 @@ its whole size in RAM. `-prune N` (`core/prune.go`) keeps the state and every
 header for all time and drops the bodies deeper than N, replacing them with the
 same header-only placeholders a fast-synced node already uses below its snapshot
 (`BlockFromHeader`) — which is why nothing in validation, supply accounting or
-maturity had to change.
+maturity had to change. Pruning is the right trade for a node that only
+validates; a node that must keep *serving* history wants offloading instead
+(next section).
 
 Three things make that safe rather than merely smaller:
 
@@ -1428,6 +1478,68 @@ is the transaction that issued it, not the fact of it.
 Pruning bounds disk as well as memory: compaction (above) rewrites the store so
 pruned heights keep only header-only records, and a restart bootstraps from the
 sidecar snapshot rather than replaying bodies it no longer has.
+
+**Offloading bodies (`-offload N`, `core/offload.go`).** Pruning bounds memory by
+*throwing bodies away*. The block log already holds every body and is already
+indexed by height (`blockStore.offsets`), so a body does not need to also be
+resident to be available. An offloading node keeps the last N bodies in memory
+and replaces every older one with the same header-only placeholder a pruned node
+uses; the difference is that the record on disk stays whole and a read of a cold
+height fetches it (`Blockchain.bodyLocked`, one positioned read plus a decode,
+behind a 64-entry LRU). Everything that serves a body — `BlockAt`,
+`BlocksRange`, `FindTx`/`FindTxProof`, compact filters, the address index, the
+chain statistics, `Blocks()` and the JSON export — goes through that one
+accessor, so history stays served and nothing answers "empty" for a block it has.
+
+What stays resident, and why that is the bound rather than a loophole:
+
+- **every header** — linkage, median-time-past, the retarget and the header
+  commitments read them, and they are what a light client is served;
+- **the transaction index** (txid → height, position): one entry per
+  transaction and no body, which is what keeps "where is this transaction?" a
+  map hit instead of a scan of a disk log;
+- **the account state**, which is its own choice (`-diskstate`).
+
+What does not: the transactions of every block below the window, and their undo
+logs. This is safe for the reason the pruning floor is: `MinPruneKeep` is above
+`MaxReorgDepth`, so no reorg reaches a cold block and a cold body is only ever
+*read* (to serve a peer, an API call or a filter), never replayed. The window is
+raised to that floor like `-prune`'s.
+
+Four details are the reason it is more than a cache:
+
+- **Streaming open.** Replaying the log used to collect every decoded block
+  first, which is an O(chain) peak that defeats the point. With offloading the
+  store is opened through `openStoreFileSink`, each record is applied and
+  immediately offloaded, and the peak is the window. A store that is header-only
+  below a snapshot (pruned, or fast-synced) cannot be streamed, is detected at
+  its first record before anything is applied, and opens the usual way with the
+  window armed over it.
+- **`goneBelow` vs `coldTo`.** After offloading, a placeholder in memory no
+  longer means "no body". The heights that genuinely have none (a pruned or
+  snapshot prefix) are recorded when the window is armed, so `BodyHeight` and
+  `HasBody` keep telling a client "not in the chain" from "cannot be seen from
+  here", and a read of a genuinely missing body is not counted as a failed cold
+  read.
+- **A cold read is checked.** The record must decode, carry its height and
+  match the hash the chain holds for that height; otherwise it is counted
+  (`dnas_cold_read_errors_total`) and reported as unavailable rather than served.
+- **Exclusive with pruning.** Pruning compacts the log down to header-only
+  records, which is exactly what a cold read depends on. `-offload` with
+  `-prune` is refused at startup and `EnablePruning` on an offloading chain
+  does nothing.
+
+The undo logs below the window are gone, so state can no longer be rolled back
+to a cold height. `SnapshotAt` used to *succeed* in that case — rolling back
+through a missing undo log changes nothing — and return the state of the wrong
+height, which a fast-syncing client would reject against the header's state
+root at best. It now refuses (`SnapshotAtChecked`, `ErrSnapshotTooOld`) and
+`/snapshot/{height}` answers `410 Gone`. This was a latent fault of `-prune`
+too, and is fixed for both through one `undoFloor`.
+
+`/info` carries an `offload` object and `/metrics` exports `dnas_offload_keep`,
+`dnas_cold_reads_total`, `dnas_cold_cache_hits_total` and `dnas_cold_read_errors_total`: reads
+climbing while hits do not means the window is too small for the traffic.
 
 **Soft state.** Beside the authoritative chain, a node also persists four
 *conveniences* to the same directory (`peers.json`, `addrs.json` — the address
@@ -1703,9 +1815,24 @@ placeholders below the snapshot, real state at it), then downloading and *fully*
 validating only the block bodies above it. It reaches the full chain's cumulative
 work without replaying settled history — the balances proven, never trusted.
 Reorgs below the snapshot are impossible by the finality guards (§8), so the
-pruned bodies are never needed. (`dnas fastsync` currently runs in memory and
-writes no store, although a compacted pruning store (§12) already persists the
-same shape — header-only records plus a verified state snapshot.)
+pruned bodies are never needed.
+
+With `-db PATH` the result is *kept* (`core.CreateFromSnapshot`,
+`core/snapshotstore.go`): header-only records below the snapshot, the bodies
+`SnapshotBodiesFrom` says the next block needs to validate as every full node
+does, the verified state in the sidecar, and then every body above it as it is
+validated. That is exactly the shape a compacted pruning store (§12) has, so
+`dnas node -db PATH` opens it through the ordinary pruned-store path and
+carries on from the tip; fast-sync is done once per node rather than on every
+run. The order is a compaction's, so a crash leaves nothing at the path or a
+complete store: the sidecar is made durable first and the staged log is renamed
+into place last. It refuses a path that already holds a chain (installing a
+snapshot over history would be a reorg with no fork choice behind it) and a
+seed without the recent bodies (a placeholder-only chain reopens validating
+differently from the network on its first block). A run cut short above the
+snapshot leaves a valid, shorter store that a node extends by syncing. What it
+does not persist is the filter-header chain below the snapshot: it is checked
+and discarded, so the resulting node reports `filter_base` above its snapshot.
 
 So this SPV layer proves transaction *inclusion* trustlessly, *non-inclusion*
 under the filter honest-node assumption (or the chain's work, from
@@ -1729,7 +1856,7 @@ with `httptest`). Highlights:
   confirmation instead of guessing which to ask), `/supply` (minted, burned,
   circulating and the conservation check, §9), `/peers`, `/address`,
   `/estimatefee?blocks=N` (recommended fee = base fee + estimated tip),
-  `/metrics` (Prometheus text — 63 series: chain, mempool count *and bytes*, peers
+  `/metrics` (Prometheus text — 67 series: chain, mempool count *and bytes*, peers
   and their ban scores, reorg totals and depth, orphan count, hashrate and block
   intervals, supply, tip age, blocks-behind, shares, and webhook delivery. Most of
   those numbers existed already but only as JSON on five different endpoints,
@@ -2309,7 +2436,10 @@ it drivable by a script and testable at all.
   that built it (the two must match). Both are gitignored build artifacts; the
   directory is embedded with `//go:embed all:wasmdist` so a plain `go build`
   still works without them, and `build` depends on `wasm` so a locally built
-  binary serves a working explorer.
+  binary serves a working explorer. `dist`, `deb`, `rpm` and `scripts/build.sh`
+  do NOT run it, so release tarballs and packages are built without the bundle
+  and their explorer reports the verifier as unavailable (`/info.verifier` is
+  false) until `make wasm` is run first.
 - **`scripts/build.sh`** cross-compiles static binaries (`CGO_ENABLED=0`,
   `-trimpath`) for `linux/amd64` + `linux/arm64` and tarballs them.
 - **Releases are reproducible**, and that is checked rather than asserted:
@@ -2378,8 +2508,9 @@ See [scripts/README.md](scripts/README.md) for the script details.
   client could burn coin to a typo.
 - API auth is a single shared bearer token on write endpoints, not per-user
   authentication; reads are unauthenticated.
-- Locator sync transfers only the divergent suffix for normal forks; deep/losing
-  forks fall back to whole-chain exchange. Reorgs deeper than `MaxReorgDepth`, or
+- Locator sync transfers only the divergent suffix, by range; there is no
+  whole-chain exchange. A competing suffix still losing after `maxForkBlocks`
+  (8 batches) is dropped rather than followed. Reorgs deeper than `MaxReorgDepth`, or
   crossing a checkpoint, are refused (finality) — a node offline past that depth
   must resync from a trusted store rather than over the wire.
 - The fee market is a burned, **per-byte** EIP-1559 base fee (consensus) plus
@@ -2458,13 +2589,14 @@ See [scripts/README.md](scripts/README.md) for the script details.
   on a real network difficulty tracks hashpower without bound; only a devnet /
   regtest (`NoRetarget`) holds it at the easy genesis floor for instant blocks.
 - Snapshot fast-sync bootstraps trustlessly (state verified against the header
-  state root, anchored by a checkpoint) but `dnas fastsync` runs in memory and
-  writes no store, even though a pruning node's compacted store (§12) already
-  persists the same shape. A
-  fast-synced node also cannot fold the filter commitments of bodies it never
-  saw, so it reports `filter_base` above its snapshot and answers 410 below it:
-  it can validate the chain it has, and it cannot serve a light client the old
-  part of it.
+  state root, anchored by a checkpoint) and, with `-db`, writes the result to a
+  store a node opens directly (§14). It still cannot persist the filter-header
+  chain below the snapshot, and a fast-synced node cannot fold the filter
+  commitments of bodies it never saw, so it reports `filter_base` above its
+  snapshot and answers 410 below it: it can validate the chain it has, and it
+  cannot serve a light client the old part of it. The checks fast-sync runs
+  against peers (`-peers`) are made once, at bootstrap, and are not repeated by
+  the node that later runs on the store.
 - `-prune` now bounds a node's disk as well as its memory: the log is compacted
   to match the pruned chain and a verified state snapshot is written beside it to
   restart from (§12). Two honest limits remain. Pruned heights keep a header-only
@@ -2595,10 +2727,28 @@ See [scripts/README.md](scripts/README.md) for the script details.
   supply is permanently one, and that it commits to this digest; it cannot say
   the digest still resolves to anything.
 
-- The binary wire format saves about 18% on a batch of transactions, which is
-  less than the change sounds. The payload is still mostly hex strings, because
-  `Transaction` stores hashes and signatures as hex; storing them as bytes is a
-  change to core's types rather than to the wire, and is the next increment.
+- A transaction holds its keys, signatures, preimage and script as bytes
+  (`HexBytes`, §5), but the *consensus* encoding still hashes their hex text, so
+  the fee-bearing size and the txid carry a 2× expansion of those fields that a
+  byte encoding would not. Changing it is a flag-day consensus change (every
+  txid moves) and was deliberately not bundled with a representation change.
+  The binary store and wire records were already raw bytes for these fields, so
+  they gained nothing in size from it; the saving is resident memory and the
+  decode work in signature verification.
+- Hex is case-insensitive and `HexBytes` is not: upper-case hex decodes to the
+  same bytes and re-encodes lower-case. That makes a witness unmalleable at every
+  height, and means a chain containing a transaction whose txid was computed over
+  upper-case text would not replay unchanged. `canonicalwitness` is kept as a
+  no-op name so existing configuration loads.
+- `-offload` keeps old bodies in the block log, not in memory, and what stays
+  resident is still O(chain): every header, one transaction-index entry per
+  transaction, and (with `-addrindex`) an 8-byte offset per posting. A read of a
+  cold body is a disk read plus a decode behind a 64-entry cache; the endpoints
+  that walk many blocks (`/series`, `/chainstats` with a large window, `/chain`
+  with a large page, `/cfilters`) read every cold block they cover, and the API
+  limiter prices them by what was asked for, not by whether it was cold. It is
+  exclusive with `-prune`, and the undo logs below the window are gone, so a
+  snapshot below it is refused (410).
 
 - The browser verifier is a 4 MB WebAssembly binary that must be built
   (`make wasm`) and is gitignored. A binary built without it serves no

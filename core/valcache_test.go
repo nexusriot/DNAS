@@ -29,7 +29,7 @@ func TestValidationCacheSkipsRepeatWork(t *testing.T) {
 
 	// A different transaction with a bad signature is not covered by the entry.
 	forged := tx
-	forged.Signature = strings.Repeat("ab", 64)
+	forged.Signature = MustHex(strings.Repeat("ab", 64))
 	if err := c.Verify(forged); err == nil {
 		t.Fatal("cache accepted a transaction with a different (invalid) signature")
 	}
@@ -117,8 +117,8 @@ func TestBlockVerifyOpsBudget(t *testing.T) {
 	}
 	ms := Transaction{
 		To: "dnasx", Amount: 1, Fee: 1,
-		Multisig:   &MultisigScript{Threshold: 1, PubKeys: pks},
-		Signatures: make([]string, len(pks)),
+		Multisig:   &MultisigScript{Threshold: 1, PubKeys: mustHexList(pks)},
+		Signatures: make([]HexBytes, len(pks)),
 	}
 	want := len(pks) * len(pks)
 	if got := VerifyOps(ms); got != want {
@@ -157,8 +157,8 @@ func TestBlockOverVerifyBudgetIsRejected(t *testing.T) {
 	for i := range txs {
 		txs[i] = Transaction{
 			From: msAddr, To: "dnasx", Amount: 1, Fee: 1, Nonce: uint64(i),
-			Multisig:   &MultisigScript{Threshold: 1, PubKeys: pks},
-			Signatures: make([]string, len(pks)),
+			Multisig:   &MultisigScript{Threshold: 1, PubKeys: mustHexList(pks)},
+			Signatures: make([]HexBytes, len(pks)),
 		}
 	}
 	err = bc.AddBlock(mineOn(t, bc, miner.Address(), txs))

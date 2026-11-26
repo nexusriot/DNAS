@@ -34,6 +34,20 @@ func HTLCAddress(hashHex, recipientHex, senderHex string, timeout uint64) (strin
 	if err != nil || len(snd) != ed25519.PublicKeySize {
 		return "", errors.New("bad sender public key")
 	}
+	return HTLCAddressRaw(hash, rec, snd, timeout)
+}
+
+// HTLCAddressRaw is HTLCAddress over raw bytes.
+func HTLCAddressRaw(hash, rec, snd []byte, timeout uint64) (string, error) {
+	if len(hash) != sha256.Size {
+		return "", errors.New("htlc hash must be 32-byte hex (sha256 of the preimage)")
+	}
+	if len(rec) != ed25519.PublicKeySize {
+		return "", errors.New("bad recipient public key")
+	}
+	if len(snd) != ed25519.PublicKeySize {
+		return "", errors.New("bad sender public key")
+	}
 	h := sha256.New()
 	h.Write([]byte("dnas-htlc"))
 	h.Write(hash)

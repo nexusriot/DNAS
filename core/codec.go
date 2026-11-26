@@ -1,6 +1,9 @@
 package core
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"encoding/hex"
+)
 
 // Canonical consensus serialization.
 //
@@ -65,6 +68,22 @@ func (c *cbuf) strs(ss []string) {
 	}
 }
 
+// hexstr writes a byte field the way the consensus encoding has always spelled
+// it: as the length-prefixed lowercase hex TEXT. The bytes are what a
+// transaction holds, but the txid, the fee-bearing size and the signing
+// preimage are over this text, and changing it would fork every chain.
+func (c *cbuf) hexstr(h HexBytes) {
+	c.u32(uint32(2 * len(h)))
+	c.b = hex.AppendEncode(c.b, h)
+}
+
+func (c *cbuf) hexstrs(hs []HexBytes) {
+	c.u32(uint32(len(hs)))
+	for _, h := range hs {
+		c.hexstr(h)
+	}
+}
+
 // signedFields writes everything a sender authorizes: the fields that define the
 // transfer, excluding the signature/authorization fields themselves.
 func (t Transaction) signedFields(c *cbuf) {
@@ -126,9 +145,9 @@ func (t Transaction) signedFields(c *cbuf) {
 	// A non-fungible issuance appends its metadata commitment here rather than
 	// extending the AssetIssue block above, so a fungible issuance encodes
 	// byte-for-byte as it always did and keeps its txid.
-	if t.Issue != nil && t.Issue.Metadata != "" {
+	if t.Issue != nil && len(t.Issue.Metadata) > 0 {
 		c.byte(nftTag)
-		c.str(t.Issue.Metadata)
+		c.hexstr(t.Issue.Metadata)
 	}
 	// A name operation is appended only when present, for the same reason as
 	// every optional block above: a transaction without one encodes, hashes and
@@ -158,26 +177,26 @@ func (t Transaction) canonicalBytes() []byte {
 	c := &cbuf{}
 	c.byte(txCodecVersion)
 	t.signedFields(c)
-	c.str(t.PubKey)
-	c.str(t.Signature)
+	c.hexstr(t.PubKey)
+	c.hexstr(t.Signature)
 	if t.Multisig != nil {
 		c.byte(1)
 		c.u64(uint64(t.Multisig.Threshold))
-		c.strs(t.Multisig.PubKeys)
+		c.hexstrs(t.Multisig.PubKeys)
 	} else {
 		c.byte(0)
 	}
-	c.strs(t.Signatures)
+	c.hexstrs(t.Signatures)
 	if t.HTLC != nil {
 		c.byte(1)
-		c.str(t.HTLC.Hash)
-		c.str(t.HTLC.Recipient)
-		c.str(t.HTLC.Sender)
+		c.hexstr(t.HTLC.Hash)
+		c.hexstr(t.HTLC.Recipient)
+		c.hexstr(t.HTLC.Sender)
 		c.u64(t.HTLC.Timeout)
 	} else {
 		c.byte(0)
 	}
-	c.str(t.Preimage)
+	c.hexstr(t.Preimage)
 	// Appended only when present, for the same reason as the optional signed
 	// blocks above: a transaction that uses neither feature encodes as it always
 	// did. The sponsor's authorization is NOT part of the signing bytes (the
@@ -185,13 +204,13 @@ func (t Transaction) canonicalBytes() []byte {
 	// the block's merkle root once mined.
 	if t.FeePayer != "" {
 		c.byte(feeAuthTag)
-		c.str(t.FeePayerPubKey)
-		c.str(t.FeePayerSig)
+		c.hexstr(t.FeePayerPubKey)
+		c.hexstr(t.FeePayerSig)
 	}
 	if t.Vault != nil {
 		c.byte(vaultTag)
-		c.str(t.Vault.Hot)
-		c.str(t.Vault.Cold)
+		c.hexstr(t.Vault.Hot)
+		c.hexstr(t.Vault.Cold)
 		c.u64(t.Vault.Unlock)
 	}
 	// The predicate and its witness are part of the TXID but not of the signing
@@ -201,8 +220,8 @@ func (t Transaction) canonicalBytes() []byte {
 	// covered.
 	if t.Script != nil {
 		c.byte(scriptTag)
-		c.str(t.Script.Script)
-		c.strs(t.Script.Args)
+		c.hexstr(t.Script.Script)
+		c.hexstrs(t.Script.Args)
 	}
 	return c.b
 }

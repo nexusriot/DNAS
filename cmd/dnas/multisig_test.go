@@ -138,7 +138,11 @@ func TestMultisigFileCannotBeRedirectedAfterSigning(t *testing.T) {
 	// address is a hash of the script, so it no longer names the funded account.
 	_, otherKeys := members(t, 2)
 	hijacked := tx
-	hijacked.Multisig = &core.MultisigScript{Threshold: 2, PubKeys: otherKeys}
+	hijackKeys, err := parseKeyList(otherKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hijacked.Multisig = &core.MultisigScript{Threshold: 2, PubKeys: hijackKeys}
 	if err := hijacked.VerifySignature(); err == nil {
 		t.Fatal("a spend whose script was replaced verified")
 	}

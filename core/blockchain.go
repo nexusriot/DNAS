@@ -91,6 +91,19 @@ type Blockchain struct {
 	// activation height onward, so a header can commit to the whole chain
 	// behind it and ancestry becomes provable in O(log n). See mmr.go.
 	history *MMR
+
+	// Body offloading (offload.go). offloadKeep is the resident window (0 =
+	// off); heights in [1, coldTo) have a header-only entry in blocks while their
+	// body stays in the log, and heights in [1, goneBelow) have no body anywhere
+	// (a fast-synced or pruned prefix). cold caches decoded cold reads.
+	offloadKeep uint64
+	coldTo      uint64
+	goneBelow   uint64
+	cold        *coldCache
+	// undoFloor is the highest height whose undo log has been discarded —
+	// by pruning, by offloading, or because the chain was seeded from a
+	// snapshot at that height. State cannot be rolled back to anything below it.
+	undoFloor uint64
 }
 
 // ValidationCache returns the chain's signature-verification cache, so the
@@ -180,12 +193,17 @@ func (bc *Blockchain) Len() int {
 	return len(bc.blocks)
 }
 
-// Blocks returns a copy of the full chain, safe to hand to callers.
+// Blocks returns a copy of the full chain, safe to hand to callers. On a node
+// that offloads bodies this reads every cold body back from the log, so the
+// result is the whole chain in memory — which is what the caller asked for, and
+// is not something to call on a hot path.
 func (bc *Blockchain) Blocks() []Block {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	out := make([]Block, len(bc.blocks))
-	copy(out, bc.blocks)
+	for i := range bc.blocks {
+		out[i] = bc.bodyLocked(uint64(i))
+	}
 	return out
 }
 
@@ -282,19 +300,20 @@ func (bc *Blockchain) BlocksRange(from, to uint64, max int) []Block {
 	}
 	out := make([]Block, 0, to-from+1)
 	for i := from; i <= to; i++ {
-		out = append(out, bc.blocks[i])
+		out = append(out, bc.bodyLocked(i))
 	}
 	return out
 }
 
-// BlockAt returns the block body at the given height.
+// BlockAt returns the block body at the given height. On a node that offloads
+// bodies (offload.go) a cold height is read back from the log.
 func (bc *Blockchain) BlockAt(height uint64) (Block, bool) {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	if height >= uint64(len(bc.blocks)) {
 		return Block{}, false
 	}
-	return bc.blocks[height], true
+	return bc.bodyLocked(height), true
 }
 
 // TxProof is a transaction-inclusion proof for a light client: the block it was
@@ -321,7 +340,7 @@ func (bc *Blockchain) FindTxProof(txHash string) (TxProof, bool) {
 	if !ok {
 		return TxProof{Found: false}, false
 	}
-	b := bc.blocks[loc.Height]
+	b := bc.bodyLocked(loc.Height)
 	proof, _ := MerkleProof(b.Transactions, loc.Index)
 	return TxProof{
 		Found:         true,
@@ -367,7 +386,8 @@ func (bc *Blockchain) AddBlock(block Block) error {
 	bc.indexBlock(block)
 	bc.burned += blockBurned(block)
 	bc.extendFilterHeadersLocked(block)
-	bc.pruneLocked() // a no-op unless this node prunes (see prune.go)
+	bc.pruneLocked()   // a no-op unless this node prunes (see prune.go)
+	bc.offloadLocked() // a no-op unless this node offloads bodies (see offload.go)
 	bc.maybeFlushState()
 	return nil
 }
@@ -588,6 +608,7 @@ func (bc *Blockchain) reorgLocked(fork int, suffix []Block) (bool, []Block, erro
 	// A reorg can advance the tip by many blocks at once, which moves the prune
 	// cutoff with it.
 	bc.pruneLocked()
+	bc.offloadLocked()
 	bc.maybeFlushState()
 	return true, disconnected, nil
 }
@@ -760,7 +781,11 @@ func ValidateHeaderChain(headers []Header, prevHash string, prevIndex uint64) er
 func (bc *Blockchain) Save(path string) error {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
-	data, err := json.MarshalIndent(bc.blocks, "", "  ")
+	all := make([]Block, len(bc.blocks))
+	for i := range bc.blocks {
+		all[i] = bc.bodyLocked(uint64(i)) // an offloaded body is exported whole
+	}
+	data, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -778,7 +803,34 @@ func (bc *Blockchain) Save(path string) error {
 // block. Account state is the in-memory ledger; OpenDisk is the same open
 // with accounts in a file.
 func Open(path string) (*Blockchain, error) {
-	return openChain(path, nil)
+	return openChain(path, nil, 0)
+}
+
+// OpenOptions are the ways a chain can be opened beyond the defaults.
+type OpenOptions struct {
+	// StatePath, when set, keeps the account ledger in a file (see OpenDisk).
+	StatePath string
+	// Offload, when non-zero, keeps only that many recent block bodies in memory
+	// and reads older ones back from the log on demand (see offload.go). It is
+	// raised to MinPruneKeep if lower. The open itself streams the log, so the
+	// peak is the window rather than the chain.
+	Offload uint64
+}
+
+// OpenWith opens the block log at path with the given options.
+func OpenWith(path string, opts OpenOptions) (*Blockchain, error) {
+	var st StateDB
+	if opts.StatePath != "" {
+		d, err := NewDiskState(opts.StatePath)
+		if err != nil {
+			return nil, err
+		}
+		st = d
+	}
+	if opts.Offload != 0 && opts.Offload < MinPruneKeep {
+		opts.Offload = MinPruneKeep
+	}
+	return openChain(path, st, opts.Offload)
 }
 
 // OpenDisk is Open with the account ledger in a file at statePath. The file
@@ -792,10 +844,82 @@ func OpenDisk(blockPath, statePath string) (*Blockchain, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openChain(blockPath, st)
+	return openChain(blockPath, st, 0)
 }
 
-func openChain(path string, state StateDB) (*Blockchain, error) {
+// errStreamFallback is returned by the streaming replay when the store turns
+// out to be pruned or snapshot-seeded, which needs the collecting open.
+var errStreamFallback = errors.New("store is header-only below a snapshot: not streamable")
+
+// openChainStreaming replays the block log one record at a time with body
+// offloading armed, so each body is dropped from memory as soon as it is
+// deeper than the window. ok is false (and nothing has been applied) when the
+// store has a header-only prefix; the caller then uses the collecting open.
+func openChainStreaming(path string, state StateDB, keep uint64) (*Blockchain, bool, error) {
+	if err := recoverReorg(path); err != nil {
+		return nil, false, err
+	}
+	bc := newChain(state)
+	bc.armOffloadLocked(keep) // goneBelow = 1: a streamable store has every body
+	store, _, err := openStoreFileSink(path, func(i int, b Block) error {
+		if i == 0 {
+			if b.Hash != GenesisBlock().Hash {
+				return errors.New("genesis mismatch (incompatible store)")
+			}
+			return nil
+		}
+		if i == 1 && b.IsPlaceholder() {
+			return errStreamFallback
+		}
+		if err := bc.AddBlock(b); err != nil {
+			return fmt.Errorf("replay block %d: %w", i, err)
+		}
+		return nil
+	})
+	if errors.Is(err, errStreamFallback) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(store.offsets) == 0 {
+		if err := store.append(GenesisBlock()); err != nil {
+			store.close()
+			return nil, false, err
+		}
+	}
+	bc.store = store // future writes now persist, and cold reads have a file
+	bc.storePath = path
+	if ds, ok := bc.state.(*diskState); ok && ds.dirtyCount() > 0 {
+		if err := ds.Flush(); err != nil {
+			store.close()
+			return nil, false, err
+		}
+	}
+	return bc, true, nil
+}
+
+func openChain(path string, state StateDB, offload uint64) (*Blockchain, error) {
+	if offload > 0 {
+		bc, ok, err := openChainStreaming(path, state, offload)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return bc, nil
+		}
+		// A header-only prefix (pruned or fast-synced store): open it the usual
+		// way, then arm the window over what it holds.
+		bc, err = openChain(path, state, 0)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := bc.EnableOffload(offload); err != nil {
+			bc.Close()
+			return nil, err
+		}
+		return bc, nil
+	}
 	store, blocks, err := openStore(path)
 	if err != nil {
 		return nil, err
@@ -1330,13 +1454,13 @@ func validateCoinbaseShape(cb Transaction, height uint64) error {
 	if cb.AssetID != "" || cb.Issue != nil || cb.AssetOp != nil {
 		return errors.New("coinbase must not carry an asset")
 	}
-	if cb.PubKey != "" || cb.Signature != "" || len(cb.Signatures) > 0 {
+	if len(cb.PubKey) > 0 || len(cb.Signature) > 0 || len(cb.Signatures) > 0 {
 		return errors.New("coinbase must not carry signatures")
 	}
-	if cb.Multisig != nil || cb.HTLC != nil || cb.Vault != nil || cb.Preimage != "" {
+	if cb.Multisig != nil || cb.HTLC != nil || cb.Vault != nil || len(cb.Preimage) > 0 {
 		return errors.New("coinbase must not carry an authorization script")
 	}
-	if cb.FeePayer != "" || cb.FeePayerPubKey != "" || cb.FeePayerSig != "" {
+	if cb.FeePayer != "" || len(cb.FeePayerPubKey) > 0 || len(cb.FeePayerSig) > 0 {
 		return errors.New("coinbase must not carry a fee sponsor (it pays no fee)")
 	}
 	if len(cb.Memo) > MaxMemoBytes {
@@ -1393,12 +1517,8 @@ func checkTxAtHeight(tx Transaction, height uint64) error {
 	if tx.IsScript() && !IsUpgradeActive(UpgradeScript, height) {
 		return errors.New("script-authorized spends are not active at this height")
 	}
-	// Height-activated rule (consensus upgrade): one id per script spend.
-	if tx.IsScript() && IsUpgradeActive(UpgradeCanonicalWitness, height) {
-		if err := canonicalScriptHex(tx); err != nil {
-			return err
-		}
-	}
+	// One id per script spend is not a rule here: a witness is held as bytes,
+	// so it has no second spelling to mutate (see UpgradeCanonicalWitness).
 	// Height-activated rule (consensus upgrade): name-service operations.
 	if tx.IsNameOp() && !IsUpgradeActive(UpgradeNameService, height) {
 		return errors.New("name-service operations are not active at this height")
@@ -1630,7 +1750,7 @@ func applyIssue(state StateDB, tx Transaction, reserve, payerReserve uint64, set
 		return fmt.Errorf("asset supply must be in 1..%d", MaxAssetSupply)
 	}
 	if tx.Issue.IsNonFungible() {
-		if err := validMetadata(tx.Issue.Metadata); err != nil {
+		if err := validMetadata(tx.Issue.Metadata.String()); err != nil {
 			return err
 		}
 		if tx.Issue.Supply != 1 {

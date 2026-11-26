@@ -52,9 +52,11 @@ const (
 	MsgGetCFHeaders MsgType = "getcfheaders" // request the filter-header chain
 	MsgCFHeaders    MsgType = "cfheaders"    // that stretch of the filter-header chain
 
-	// Whole-chain exchange, used only as a fork/bootstrap fallback.
-	MsgGetChain MsgType = "getchain"
-	MsgChain    MsgType = "chain"
+	// There is deliberately no whole-chain message. "getchain"/"chain" used to
+	// be the fallback for a fork the ranged path could not resolve: every block
+	// a node had, in one frame, with no natural size. A fork is now resolved by
+	// ranges of its suffix (forksync.go), and a node sent either type ignores it
+	// like any other it does not know.
 
 	// Liveness keepalive: an idle peer is pinged and expected to pong, so a
 	// half-open connection (a peer that died without closing) is detected and
@@ -157,7 +159,6 @@ type Message struct {
 
 	Txs    []core.Transaction `json:"txs,omitempty"` // a batch of pending transactions
 	Blocks []core.Block       `json:"blocks,omitempty"`
-	Chain  []core.Block       `json:"chain,omitempty"`
 
 	// headers-first sync
 	Headers []core.Header `json:"headers,omitempty"`

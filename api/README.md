@@ -77,7 +77,7 @@ anyone may issue "GOLD"), `/asset/{id}` (one asset plus its holders and the held
 total, which must equal the issued supply), `/webhooks` (delivery counters),
 `/peers`, `/address`, `/estimatefee?blocks=N`
 (recommended per-byte fee = base fee + estimated tip, never below the relay
-floor), `/metrics` (Prometheus format: 63 series covering the chain, the mempool
+floor), `/metrics` (Prometheus format: 67 series covering the chain, the mempool
 by count *and* bytes, peers and their ban scores, reorg totals and depth, orphan
 count, hashrate and block intervals, supply, tip age, blocks-behind, the share
 ledger and webhook delivery — most of these were previously reachable only as
@@ -91,6 +91,10 @@ larger than the canonical encoding those bound). The cap is on the reader, not o
 `Content-Length`, so a request that understates its length is still cut off
 mid-stream. Endpoints gated on node configuration (`/generate`, `/faucet`) refuse
 with **403** before reading the body at all.
+
+A node running with `-offload` serves old bodies from its block log instead
+(`body_height` stays 1, nothing answers 410), and reports its window and cold-read
+counters in `/info`'s `offload` object and `dnas_cold_*` in `/metrics`.
 
 A node that has **pruned** a block body, or fast-synced above it, answers
 `/block/{i}`, `/cfilter/{i}` and `/cfheaders` with **410 Gone** rather than 404,
@@ -109,7 +113,8 @@ state root — for an account that does not exist it answers a verifiable
 *absence* proof with `found: false`, not 404, since arriving at an empty trie slot
 is itself the proof that nothing is there), `/snapshot/{height}` (the full account
 state at a height — or `/snapshot/latest` — verified against the header's state
-root, for `dnas fastsync`), plus the compact block filters `/cfilters`,
+root, for `dnas fastsync`; **410** for a height below the undo history a pruning
+or offloading node still holds, rather than the state of some other height), plus the compact block filters `/cfilters`,
 `/cfilter/{index}`, and the BIP157-style filter-header chain `/cfheaders` for
 non-inclusion scans. `/nameproof/{name}` is the state proof for a name (it takes
 the name and derives the key server-side, because a name's key contains a NUL byte

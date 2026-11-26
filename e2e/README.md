@@ -12,7 +12,7 @@ make e2e-docker   # the same suite, hermetically, in a container (needs only Doc
 ```
 
 They are behind the `e2e` build tag, so `make test` and `go test ./core/...`
-never pick them up: they spawn processes, bind sockets, and take ~40 s.
+never pick them up: they spawn processes, bind sockets, and take about a minute.
 
 Most commands print their errors and still exit 0, so assertions are on the
 output text (`mustContain`). A few deliberately exit **non-zero** — `dnas health`
@@ -105,6 +105,9 @@ arm64 hosts resolve the same pin.
 | `TestSPVScanFindsAndClearsBlocks` | compact filters, including provable non-inclusion |
 | `TestSPVHistoryReconstructsTransfers` | light-wallet history reconstruction |
 | `TestFastSyncBootstrapsFromSnapshot` | snapshot verification against the header state root |
+| `TestFastSyncPersistsAStoreANodeCanRunOn` | `fastsync -db` writing a store a node opens, follows the network from, and keeps across a restart; refusing to write over an existing chain |
+| `TestOffloadedNodeServesColdBodiesAcrossARestart` | `-offload` serving a body, an inclusion proof and a transaction lookup far below its window, before and after a restart that streams the log; refusing `-offload` with `-prune` |
+| `TestLongForkIsResolvedByRanges` | a 300-block fork, longer than one 256-block download batch, resolved by ranges with no whole-chain request |
 | `TestExternalMinerProducesABlock` | the `/blocktemplate` → `/submitblock` mining protocol |
 | `TestNetworkSeparation` | a chain store or a client being usable on the wrong network |
 | `TestMempoolReconciliationOnJoin` | a late-joining node never learning a pending payment |

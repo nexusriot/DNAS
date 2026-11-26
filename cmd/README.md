@@ -28,8 +28,8 @@ dnas spv [-api URL] wallet [-f FILE] add|update|status|list|forget          pers
 dnas spv [-api URL] wallet -key FILE new|send <to> <amount>                 self-custodial light wallet (signs locally)
 dnas spv [-api URL] wallet -key FILE issue <ticker> <supply>                mint a native asset (token)
 dnas spv [-api URL] wallet -key FILE -asset ID send <to> <amount>           transfer a native asset
-dnas fastsync [-api URL] [-checkpoint H:HASH] [-height H] [-peers LIST] [-netkey KEY] [addr...]
-                                                                            bootstrap state from a verified snapshot
+dnas fastsync [-api URL] [-db PATH] [-checkpoint H:HASH] [-height H] [-peers LIST] [-netkey KEY] [addr...]
+                                                                            bootstrap state from a verified snapshot; -db writes a store `dnas node -db PATH` opens
 dnas spv [-api URL] wallet label|note|export|import                          private labels, notes, and a key-free watch list
 dnas miner -api URL -address ADDR [-once] [-shares] [-longpoll=false]       external miner (template -> mine -> submit)
 dnas faucet [-api URL] [-address ADDR]                                      ask a testnet/regtest node for coin

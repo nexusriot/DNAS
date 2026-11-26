@@ -4,6 +4,7 @@
 #   sudo install -m 0644 scripts/packaging/dnas.service /etc/systemd/system/
 #   sudo useradd --system --home-dir /var/lib/dnas --shell /usr/sbin/nologin dnas
 #   sudo install -d -o dnas -g dnas -m 0750 /var/lib/dnas /etc/dnas
+#   echo '{}' | sudo tee /etc/dnas/node.json   # -config is mandatory: a missing file is fatal
 #   sudo systemctl daemon-reload && sudo systemctl enable --now dnas
 #
 # Configuration lives in /etc/dnas/node.env (read below) and /etc/dnas/node.json
@@ -30,7 +31,8 @@ EnvironmentFile=-/etc/dnas/node.env
 
 ExecStart=/usr/bin/dnas node -config /etc/dnas/node.json -db /var/lib/dnas/chain.db \
           -wallet /var/lib/dnas/wallet.json -nodekey /var/lib/dnas/nodekey.json
-ExecReload=/bin/kill -HUP $MAINPID
+# No ExecReload: the node handles SIGINT/SIGTERM only, and a SIGHUP would
+# terminate it. Change configuration with a restart.
 
 # A node that is killed mid-write poisons its store rather than corrupting it
 # silently, but a graceful stop lets it save its peers, bans, mempool and pool

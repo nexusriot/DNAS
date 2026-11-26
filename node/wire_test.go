@@ -12,7 +12,7 @@ import (
 
 func sampleMessages() []Message {
 	tx := core.Transaction{From: "dnasfrom", To: "dnasto", Amount: 5 * core.Coin,
-		Fee: 10, Nonce: 2, PubKey: "aa", Signature: "bb", Memo: "hi"}
+		Fee: 10, Nonce: 2, PubKey: core.MustHex("aa"), Signature: core.MustHex("bb"), Memo: "hi"}
 	blk := core.Block{Version: 1, Index: 7, Timestamp: 1700000000, PrevHash: "pp",
 		MerkleRoot: "mm", StateRoot: "ss", BaseFee: 3, Bits: 0x1f0fffff, Nonce: 9,
 		Hash: "hh", FilterRoot: "ff", HistoryRoot: "rr",
@@ -26,7 +26,6 @@ func sampleMessages() []Message {
 		{Type: MsgBlock, Block: &blk},
 		{Type: MsgTxs, Txs: []core.Transaction{tx, tx}},
 		{Type: MsgBlocks, Blocks: []core.Block{blk}},
-		{Type: MsgChain, Chain: []core.Block{blk}},
 		{Type: MsgHeaders, Headers: []core.Header{blk.Header()}},
 		{Type: MsgGetHeaders, Locator: []string{"l1", "l2"}, From: 4, To: 9},
 		{Type: MsgInv, Hashes: []string{"h1", "h2"}, Index: 12, Hash: "tip"},
@@ -102,7 +101,7 @@ func TestWriterStaysJSONForAnOldPeer(t *testing.T) {
 func TestBinaryIsSmallerThanJSON(t *testing.T) {
 	tx := core.Transaction{From: "dnas" + strings.Repeat("a", 48), To: "dnas" + strings.Repeat("b", 48),
 		Amount: 5 * core.Coin, Fee: 10, Nonce: 2,
-		PubKey: strings.Repeat("c", 64), Signature: strings.Repeat("d", 128)}
+		PubKey: core.MustHex(strings.Repeat("c", 64)), Signature: core.MustHex(strings.Repeat("d", 128))}
 	txs := make([]core.Transaction, 50)
 	for i := range txs {
 		txs[i] = tx
@@ -218,7 +217,6 @@ func assertMessageEqual(t *testing.T, want, got Message) {
 	}
 	eqBlocks(t, "txs", txHashes(want.Txs), txHashes(got.Txs))
 	eqBlocks(t, "blocks", blockHashes(want.Blocks), blockHashes(got.Blocks))
-	eqBlocks(t, "chain", blockHashes(want.Chain), blockHashes(got.Chain))
 	if len(got.Headers) != len(want.Headers) {
 		t.Fatalf("headers: got %d want %d", len(got.Headers), len(want.Headers))
 	}

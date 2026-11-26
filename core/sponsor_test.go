@@ -120,11 +120,11 @@ func TestSponsorShapeRules(t *testing.T) {
 	w, _ := wallet.New()
 	sponsor, _ := wallet.New()
 	cases := map[string]Transaction{
-		"key without a payer":       {From: w.Address(), To: "dnasx", Amount: 1, FeePayerPubKey: sponsor.PublicKeyHex()},
-		"signature without a payer": {From: w.Address(), To: "dnasx", Amount: 1, FeePayerSig: "aa"},
+		"key without a payer":       {From: w.Address(), To: "dnasx", Amount: 1, FeePayerPubKey: sponsor.PublicKey()},
+		"signature without a payer": {From: w.Address(), To: "dnasx", Amount: 1, FeePayerSig: MustHex("aa")},
 		"payer without a key":       {From: w.Address(), To: "dnasx", Amount: 1, FeePayer: sponsor.Address()},
 		"payer is the sender": {From: w.Address(), To: "dnasx", Amount: 1, FeePayer: w.Address(),
-			FeePayerPubKey: w.PublicKeyHex(), FeePayerSig: "aa"},
+			FeePayerPubKey: w.PublicKey(), FeePayerSig: MustHex("aa")},
 	}
 	for name, tx := range cases {
 		if err := CheckTxSanity(tx); err == nil {

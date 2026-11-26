@@ -17,7 +17,7 @@ License:        MIT
 URL:            https://github.com/nexusriot/DNAS
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  golang >= 1.21
+BuildRequires:  golang >= 1.26
 Requires(pre):  shadow-utils
 Recommends:     python3, python3-qt6
 
@@ -86,5 +86,5 @@ exit 0
 %attr(0750, root, dnas) %dir %{_sysconfdir}/dnas
 
 %changelog
-* Fri Sep 12 2026 DNAS <vananyev@hystax.com> - %{dnas_version}-1
+* Sat Sep 12 2026 DNAS <vananyev@hystax.com> - %{dnas_version}-1
 - Packaged from the tree; see CHANGELOG.md for what changed.

@@ -23,16 +23,37 @@ type Snapshot struct {
 // state back through the undo logs on a copy (the live chain is untouched). ok is
 // false if height is beyond the tip.
 func (bc *Blockchain) SnapshotAt(height uint64) (Snapshot, bool) {
+	s, err := bc.SnapshotAtChecked(height)
+	return s, err == nil
+}
+
+// ErrSnapshotTooOld is returned when a snapshot is asked for at a height whose
+// undo history this node has discarded (pruned, offloaded, or below a snapshot
+// it was itself seeded from).
+var ErrSnapshotTooOld = errors.New("this node no longer holds the undo history needed to reconstruct that height")
+
+// SnapshotAtChecked is SnapshotAt that says why it cannot answer.
+//
+// It rolls the current state back through the undo logs, and a node that prunes
+// or offloads has dropped the undo logs below its window. Rolling back through
+// a nil one is not an error to the loop — it simply changes nothing — so the
+// old version returned a snapshot of the WRONG state for such a height, which a
+// fast-syncing client would then reject against the header's state root at best.
+// It now refuses instead.
+func (bc *Blockchain) SnapshotAtChecked(height uint64) (Snapshot, error) {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	if height >= uint64(len(bc.blocks)) {
-		return Snapshot{}, false
+		return Snapshot{}, errors.New("no such height")
+	}
+	if height < bc.undoFloor {
+		return Snapshot{}, fmt.Errorf("%w (height %d, undo history starts above %d)", ErrSnapshotTooOld, height, bc.undoFloor)
 	}
 	state := cloneState(bc.state)
 	for i := len(bc.blocks) - 1; i > int(height); i-- {
 		applyUndo(state, bc.undos[i])
 	}
-	return Snapshot{Height: height, Header: bc.blocks[height].Header(), Accounts: stateAsMap(state)}, true
+	return Snapshot{Height: height, Header: bc.blocks[height].Header(), Accounts: stateAsMap(state)}, nil
 }
 
 // VerifySnapshot checks a snapshot is internally consistent and trustworthy: the
@@ -164,6 +185,7 @@ func NewFromSnapshotWithBodies(s Snapshot, headers []Header, recent []Block) (*B
 		// commitments cannot be folded: this node's filter-header chain starts
 		// above the snapshot, and it says so rather than serving values that would
 		// match no other node (see cfilter.go).
+		undoFloor:     s.Height,
 		filterBase:    s.Height + 1,
 		filterHeaders: nil,
 		sigCache:      NewValidationCache(DefaultValidationCacheSize),

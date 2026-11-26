@@ -144,7 +144,7 @@ func describeTx(tx core.Transaction, height uint64) txReport {
 		r.Warnings = append(r.Warnings,
 			fmt.Sprintf("only %d of %d required signatures collected", len(tx.Signatures), tx.Multisig.Threshold))
 	}
-	if tx.IsSponsored() && tx.FeePayerSig == "" {
+	if tx.IsSponsored() && len(tx.FeePayerSig) == 0 {
 		r.Warnings = append(r.Warnings, "a fee payer is named but has not counter-signed yet")
 	}
 	return r
@@ -177,7 +177,7 @@ func txAuth(tx core.Transaction) string {
 		return fmt.Sprintf("%d-of-%d multisig, %d signature(s) present",
 			tx.Multisig.Threshold, len(tx.Multisig.PubKeys), len(tx.Signatures))
 	case tx.IsHTLC():
-		if tx.Preimage != "" {
+		if len(tx.Preimage) > 0 {
 			return "HTLC claim (preimage revealed)"
 		}
 		return fmt.Sprintf("HTLC refund (valid from height %d)", tx.HTLC.Timeout)
@@ -301,12 +301,12 @@ func txInspect(args []string, quiet bool) {
 		for _, pk := range tx.Multisig.PubKeys {
 			mark := " "
 			for _, sig := range tx.Signatures {
-				if wallet.Verify(pk, sig, msg) {
+				if wallet.VerifyRaw(pk, sig, msg) {
 					mark = "x"
 					break
 				}
 			}
-			fmt.Printf("  [%s] %s\n", mark, short(pk))
+			fmt.Printf("  [%s] %s\n", mark, short(pk.String()))
 		}
 	}
 

@@ -196,3 +196,21 @@ groups:
             Either this node is not pruning, or compaction is failing. `dnas db
             verify` reports which heights it could still check; /info carries the
             last compaction error.
+
+      # An offloading node (-offload) reads old block bodies back from its log.
+      # A read that fails, or that decodes to a block whose hash is not the one
+      # the chain holds for that height, is NOT served: the body is reported as
+      # unavailable instead. So an API client sees a missing block while every
+      # other signal here stays green — the node has peers, a fresh tip and a
+      # healthy ledger. It means the log is damaged or was swapped under the
+      # node.
+      - alert: DnasColdReadFailing
+        expr: increase(dnas_cold_read_errors_total[15m]) > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "DNAS node {{ $labels.instance }} could not read a block body back from its log"
+          description: >-
+            Cold reads are failing (a read error, or a record that does not match
+            its header). Bodies below the -offload window are being reported as
+            unavailable. Stop the node and run `dnas db verify -db <store>`.

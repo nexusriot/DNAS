@@ -232,8 +232,8 @@ func TestForgedFromRejected(t *testing.T) {
 	}
 	// Mallory tries to spend from Alice's address using his own key.
 	tx := Transaction{From: alice.Address(), To: mallory.Address(), Amount: Coin, Fee: testFee, Nonce: 0}
-	tx.PubKey = mallory.PublicKeyHex()
-	tx.Signature = mallory.Sign(tx.signingBytes())
+	tx.PubKey = mallory.PublicKey()
+	tx.Signature = mallory.SignRaw(tx.signingBytes())
 	if err := bc.AddBlock(mineOn(t, bc, mallory.Address(), []Transaction{tx})); err == nil {
 		t.Fatal("expected forged sender to be rejected")
 	}

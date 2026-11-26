@@ -80,7 +80,7 @@ func (bc *Blockchain) findTxLocked(hash string) (Transaction, TxLoc, bool) {
 	if !ok || loc.Height >= uint64(len(bc.blocks)) {
 		return Transaction{}, TxLoc{}, false
 	}
-	b := bc.blocks[loc.Height]
+	b := bc.bodyLocked(loc.Height)
 	if loc.Index >= len(b.Transactions) {
 		return Transaction{}, TxLoc{}, false
 	}

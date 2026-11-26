@@ -240,24 +240,28 @@ func scriptSpend(args []string) {
 			core.FormatAmount(acc.Balance), core.FormatAmount(amount), core.FormatAmount(fee))
 	}
 
+	scriptBytes, err := core.ParseHex(sf.Script)
+	if err != nil {
+		log.Fatalf("the script file's script is not hex: %v", err)
+	}
 	tx := core.Transaction{From: sf.Address, To: *to, Amount: amount, Fee: fee,
-		Nonce: acc.Nonce, Script: &core.ScriptAuth{Script: sf.Script}}
+		Nonce: acc.Nonce, Script: &core.ScriptAuth{Script: scriptBytes}}
 
 	// The witness is assembled bottom-of-stack first: signatures, then any
 	// preimage, then the branch selector on top. That order is the one the
 	// built-in predicates consume (see core/scriptbuild.go) — and getting it
 	// backwards is the mistake that makes a correct signature look like a
 	// hash mismatch.
-	var witness []string
+	var witness []core.HexBytes
 	for _, kf := range splitList(*keyFiles) {
 		w, _, err := wallet.LoadOrCreateEncrypted(kf, walletPassphrase())
 		if err != nil {
 			log.Fatalf("key %s: %v", kf, err)
 		}
-		witness = append(witness, core.SignScriptWitness(w, tx))
+		witness = append(witness, core.MustHex(core.SignScriptWitness(w, tx)))
 	}
 	if *preimage != "" {
-		witness = append(witness, hex.EncodeToString([]byte(*preimage)))
+		witness = append(witness, core.HexBytes(*preimage))
 	}
 	if *branch != "" {
 		n, err := strconv.ParseUint(*branch, 10, 8)
@@ -265,9 +269,9 @@ func scriptSpend(args []string) {
 			log.Fatalf("bad -branch: %v", err)
 		}
 		if n != 0 {
-			witness = append(witness, "01")
+			witness = append(witness, core.HexBytes{0x01})
 		} else {
-			witness = append(witness, "")
+			witness = append(witness, core.HexBytes{})
 		}
 	}
 	tx.Script.Args = witness

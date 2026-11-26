@@ -46,13 +46,20 @@ const MinPruneKeep = MaxReorgDepth + 32
 // cannot reorg is not a node, and silently honouring an unsafe value would make
 // that failure appear later, as an inability to follow the chain.
 //
-// It prunes what already qualifies, then stays on as blocks connect.
+// It prunes what already qualifies, then stays on as blocks connect. On a chain
+// that offloads bodies it does nothing and returns 0 (see offload.go).
 func (bc *Blockchain) EnablePruning(keep uint64) uint64 {
 	if keep < MinPruneKeep {
 		keep = MinPruneKeep
 	}
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
+	if bc.offloadKeep != 0 {
+		// Pruning compacts the log down to header-only records, which is exactly
+		// what an offloading node reads its cold bodies back from. Refused, and
+		// reported as 0 so a caller cannot mistake it for a window in force.
+		return 0
+	}
 	bc.pruneKeep = keep
 	bc.pruneLocked()
 	return keep
@@ -93,6 +100,9 @@ func (bc *Blockchain) pruneLocked() {
 		bc.forgetBodyLocked(b)
 		bc.blocks[i] = BlockFromHeader(b.Header())
 		bc.undos[i] = nil // no reorg may reach here (see MinPruneKeep)
+		if i > bc.undoFloor {
+			bc.undoFloor = i
+		}
 		bc.pruned++
 	}
 	bc.maybeCompactStoreLocked(cutoff)
@@ -158,6 +168,12 @@ func (bc *Blockchain) BodyHeight() uint64 {
 
 // bodyHeightLocked is BodyHeight without the lock. bc.mu held.
 func (bc *Blockchain) bodyHeightLocked() uint64 {
+	// An offloading node keeps cold bodies in the log, so a header-only entry in
+	// memory no longer means a missing body: the answer is the prefix that
+	// genuinely has none, recorded when the window was set up (offload.go).
+	if bc.offloadKeep != 0 {
+		return bc.goneBelow
+	}
 	for i := 1; i < len(bc.blocks); i++ {
 		if !bc.blocks[i].IsPlaceholder() {
 			return uint64(i)
@@ -174,6 +190,9 @@ func (bc *Blockchain) HasBody(height uint64) bool {
 	defer bc.mu.RUnlock()
 	if height >= uint64(len(bc.blocks)) {
 		return false
+	}
+	if bc.offloadKeep != 0 {
+		return height >= bc.goneBelow // cold bodies are in the log
 	}
 	return !bc.blocks[height].IsPlaceholder()
 }
@@ -199,7 +218,7 @@ func (bc *Blockchain) BlockBodyAt(height uint64) (Block, error) {
 	if height >= uint64(len(bc.blocks)) {
 		return Block{}, fmt.Errorf("no block at height %d", height)
 	}
-	b := bc.blocks[height]
+	b := bc.bodyLocked(height)
 	if b.IsPlaceholder() {
 		return Block{}, fmt.Errorf("%w (height %d; bodies start at %d)", ErrPrunedBody, height, bc.bodyHeightLocked())
 	}

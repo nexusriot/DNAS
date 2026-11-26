@@ -41,9 +41,6 @@ const (
 	msgRatePerSec = 100.0
 	msgRateBurst  = 200.0
 
-	// getChainCooldown throttles the expensive whole-chain request per peer.
-	getChainCooldown = 10 * time.Second
-
 	// dialRetryInterval is how long a dial loop waits before redialing a peer,
 	// whether the dial failed or an established connection dropped. It is the
 	// FIRST wait; consecutive failures double it up to dialRetryMax (see
@@ -143,7 +140,7 @@ type peer struct {
 	ip           string          // remote IP, for ban scoring
 	version      int             // negotiated protocol version
 	caps         map[string]bool // advertised capabilities (e.g. Dandelion++)
-	lastGetChain time.Time       // throttles the expensive whole-chain request
+	lastResync   time.Time       // throttles re-sending our locator after non-linking headers
 	askedMempool bool            // we have requested this peer's pending transactions
 	inbound      bool            // they dialed us (rather than the other way round)
 	since        time.Time       // when the connection was established
@@ -236,6 +233,7 @@ type Node struct {
 	syncMu     sync.Mutex
 	inflight   map[*peer]*blockRequest
 	lacking    map[*peer]lackMark // peers that said they lack a range (sync.go)
+	forkAsm    *forkAssembly      // a fork suffix still being downloaded (forksync.go)
 	bestHeight int64              // atomic
 
 	mining atomic.Bool // whether the miner is currently active (toggle at runtime)
@@ -1054,36 +1052,6 @@ func (n *Node) handleMessage(p *peer, m Message) {
 	case MsgCFHeaders:
 		n.onCFHeaders(p, m)
 
-	// whole-chain exchange, used only as a fork/bootstrap fallback — throttled
-	// per peer because serializing the whole chain is expensive.
-	case MsgGetChain:
-		if !p.lastGetChain.IsZero() && time.Since(p.lastGetChain) < getChainCooldown {
-			return
-		}
-		p.lastGetChain = time.Now()
-		p.send(Message{Type: MsgChain, Chain: n.chain.Blocks()})
-
-	case MsgChain:
-		replaced, disconnected, err := n.chain.ReplaceChain(m.Chain)
-		switch {
-		case err == nil && replaced:
-			Infof("adopted chain via fallback", "height", n.chain.Height())
-			n.noteReorg(disconnected, n.resurrectTxs(disconnected))
-			n.afterNewBlock(true)
-		case err != nil:
-			// A refused reorg is not a peer problem and must not be swallowed: the
-			// finality guard has just declined a chain that fork choice preferred,
-			// and it will decline the same one every time. If that chain is the
-			// network's, this node is now diverged and will stay diverged until an
-			// operator intervenes — so it is counted, logged loudly, and surfaced
-			// by /health, /reorgs and /metrics.
-			if ref, ok := core.AsReorgRefused(err); ok {
-				n.noteRefusedReorg(ref)
-			} else {
-				Debugf("fallback chain rejected", "err", err)
-			}
-		}
-
 	case MsgPing:
 		p.send(Message{Type: MsgPong})
 
@@ -1094,15 +1062,19 @@ func (n *Node) handleMessage(p *peer, m Message) {
 
 // onHeaders validates a header batch against our chain and, if it links and its
 // proof-of-work checks out, requests the corresponding block bodies. A batch
-// that doesn't link is a fork (fall back to whole-chain); one that is internally
-// invalid is misbehaviour (ban points).
+// that doesn't link answers a locator that is no longer ours (our tip moved
+// while it was in flight), so it is answered with a fresh one; a batch that is
+// internally invalid is misbehaviour (ban points).
 func (n *Node) onHeaders(p *peer, headers []core.Header) {
 	if len(headers) == 0 {
 		return
 	}
 	parent, ok := n.chain.HeaderAt(headers[0].Index - 1)
 	if !ok || headers[0].PrevHash != parent.Hash {
-		p.send(Message{Type: MsgGetChain})
+		if p.lastResync.IsZero() || time.Since(p.lastResync) >= headerResyncCooldown {
+			p.lastResync = time.Now()
+			p.send(n.getHeadersMsg())
+		}
 		return
 	}
 	if err := core.ValidateHeaderChain(headers, parent.Hash, parent.Index); err != nil {
@@ -1121,8 +1093,9 @@ func (n *Node) onHeaders(p *peer, headers []core.Header) {
 
 // onBlocks applies a downloaded batch of block bodies. A batch that extends our
 // tip is appended block by block; a batch that starts below our tip is a fork
-// suffix, applied as a reorg (transferring only the divergent blocks). Deep or
-// losing forks fall back to a whole-chain exchange.
+// suffix, applied as a reorg (transferring only the divergent blocks). A suffix
+// longer than one batch is continued by range (see forksync.go) — nothing here
+// ever asks for a whole chain.
 func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	n.clearRequest(p) // it answered; the slot is free for the next range
 	if len(blocks) == 0 {
@@ -1130,25 +1103,19 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	}
 	n.noteBestHeight(blocks[len(blocks)-1].Index)
 	first := blocks[0].Index
+	more := len(blocks) >= maxBlocksBatch
 
+	// The next range of a fork suffix we are already holding from this peer.
+	if fork, suffix, ok := n.continueFork(p, blocks); ok {
+		n.tryFork(p, fork, suffix, blocks, more)
+		return
+	}
+	if first == 0 {
+		return // genesis is never downloaded; nothing can build below it
+	}
 	if first <= n.chain.Height() {
 		// Fork suffix: reorg from the common ancestor (first-1).
-		adopted, disconnected, err := n.chain.ReorgFrom(first-1, blocks)
-		if err != nil || !adopted {
-			p.send(Message{Type: MsgGetChain}) // deep/losing fork: fall back
-			return
-		}
-		for _, b := range blocks {
-			n.markSeenBlock(b.Hash)
-		}
-		n.noteReorg(disconnected, n.resurrectTxs(disconnected))
-		n.afterNewBlock(true)
-		tip := n.chain.Tip()
-		Infof("reorged onto fork", "height", tip.Index, "hash", short(tip.Hash))
-		n.broadcastExcept(Message{Type: MsgInv, Index: tip.Index, Hash: tip.Hash}, p)
-		if len(blocks) == maxBlocksBatch { // fork may be deeper than one batch
-			p.send(n.getHeadersMsg())
-		}
+		n.tryFork(p, first-1, blocks, blocks, more)
 		return
 	}
 
@@ -1199,6 +1166,7 @@ func (n *Node) removePeer(p *peer) {
 	delete(n.peers, p)
 	n.peersMu.Unlock()
 	n.clearRequest(p) // whatever we asked it for will have to come from someone else
+	n.dropFork(p)
 	_ = p.conn.Close()
 }
 

@@ -55,24 +55,24 @@ func allShapesBlock(t *testing.T) Block {
 		t.Fatal(err)
 	}
 	sponsored := Transaction{From: a.Address(), To: b.Address(), Amount: Coin, Fee: testFee,
-		Nonce: 5, FeePayer: c.Address(), FeePayerPubKey: c.PublicKeyHex(),
-		FeePayerSig: "aabbccdd"}
+		Nonce: 5, FeePayer: c.Address(), FeePayerPubKey: c.PublicKey(),
+		FeePayerSig: MustHex("aabbccdd")}
 	if err := sponsored.Sign(a); err != nil {
 		t.Fatal(err)
 	}
 	multisigSpend := Transaction{
 		From: ms, To: b.Address(), Amount: Coin, Fee: testFee, Nonce: 0,
-		Multisig:   &MultisigScript{Threshold: 2, PubKeys: []string{a.PublicKeyHex(), b.PublicKeyHex(), c.PublicKeyHex()}},
-		Signatures: []string{"1111", "2222"},
+		Multisig:   &MultisigScript{Threshold: 2, PubKeys: []HexBytes{a.PublicKey(), b.PublicKey(), c.PublicKey()}},
+		Signatures: []HexBytes{MustHex("1111"), MustHex("2222")},
 	}
 	htlcSpend := Transaction{
 		From: b.Address(), To: c.Address(), Amount: Coin, Fee: testFee, Nonce: 9,
-		HTLC:     &HTLCScript{Hash: preimageHash, Recipient: b.PublicKeyHex(), Sender: a.PublicKeyHex(), Timeout: 500},
-		Preimage: "74657374",
+		HTLC:     &HTLCScript{Hash: MustHex(preimageHash), Recipient: b.PublicKey(), Sender: a.PublicKey(), Timeout: 500},
+		Preimage: MustHex("74657374"),
 	}
 	vaultSpend := Transaction{
 		From: c.Address(), To: a.Address(), Amount: Coin, Fee: testFee, Nonce: 7,
-		Vault: &VaultScript{Hot: a.PublicKeyHex(), Cold: b.PublicKeyHex(), Unlock: 1000},
+		Vault: &VaultScript{Hot: a.PublicKey(), Cold: b.PublicKey(), Unlock: 1000},
 	}
 
 	return Block{
@@ -191,10 +191,10 @@ func TestStoreCodecKeepsAddressesAndSignaturesExact(t *testing.T) {
 	if dec.From != tx.From {
 		t.Errorf("From %q -> %q", tx.From, dec.From)
 	}
-	if dec.PubKey != tx.PubKey {
+	if !dec.PubKey.Equal(tx.PubKey) {
 		t.Errorf("PubKey %q -> %q", tx.PubKey, dec.PubKey)
 	}
-	if dec.Signature != tx.Signature {
+	if !dec.Signature.Equal(tx.Signature) {
 		t.Errorf("Signature %q -> %q", tx.Signature, dec.Signature)
 	}
 	if !strings.HasPrefix(dec.From, "dnas") {

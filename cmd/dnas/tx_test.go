@@ -36,7 +36,7 @@ func TestDescribeTxSeparatesMalformedFromUnauthorized(t *testing.T) {
 
 	// Unsigned: well-formed enough for the sanity rules, and not authorized.
 	unsigned := good
-	unsigned.Signature = ""
+	unsigned.Signature = nil
 	if r := describeTx(unsigned, 10); r.SigErr == nil {
 		t.Fatal("an unsigned transaction was reported as authorized")
 	}
@@ -165,8 +165,8 @@ func TestTxAuthNamesEveryScript(t *testing.T) {
 	}{
 		{"not signed", core.NewCoinbase(w.Address(), core.Coin)},
 		{"multisig", core.Transaction{Multisig: &core.MultisigScript{Threshold: 2,
-			PubKeys: []string{"a", "b", "c"}}}},
-		{"HTLC claim", core.Transaction{HTLC: &core.HTLCScript{Timeout: 5}, Preimage: "aa"}},
+			PubKeys: []core.HexBytes{{0x0a}, {0x0b}, {0x0c}}}}},
+		{"HTLC claim", core.Transaction{HTLC: &core.HTLCScript{Timeout: 5}, Preimage: core.MustHex("aa")}},
 		{"HTLC refund", core.Transaction{HTLC: &core.HTLCScript{Timeout: 5}}},
 		{"vault", core.Transaction{Vault: &core.VaultScript{Unlock: 9}}},
 		{"single signature", core.Transaction{From: w.Address(), To: w.Address()}},

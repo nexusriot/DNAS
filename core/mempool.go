@@ -369,9 +369,6 @@ func (m *Mempool) Add(tx Transaction) (bool, error) {
 		return false, fmt.Errorf("fee %d below current relay floor %d/byte × %d bytes = %d",
 			tx.Fee, floor, size, floor*uint64(size))
 	}
-	if err := canonicalScriptHex(tx); err != nil {
-		return false, err
-	}
 	h := tx.Hash()
 	if _, ok := m.Get(h); ok {
 		return false, nil
