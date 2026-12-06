@@ -49,6 +49,7 @@ LAUNCHER
 install -D -m 0644 scripts/packaging/dnas.service %{buildroot}%{_unitdir}/dnas.service
 install -D -m 0644 README.md   %{buildroot}%{_docdir}/%{name}/README.md
 install -D -m 0644 QUICKSTART.md %{buildroot}%{_docdir}/%{name}/QUICKSTART.md
+install -D -m 0644 docs/CONFIGURATION.md %{buildroot}%{_docdir}/%{name}/CONFIGURATION.md
 install -D -m 0644 scripts/monitoring/grafana-dashboard.json \
     %{buildroot}%{_datadir}/dnas/monitoring/grafana-dashboard.json
 install -D -m 0644 scripts/monitoring/prometheus-alerts.yml \
@@ -82,6 +83,7 @@ exit 0
 %{_unitdir}/dnas.service
 %doc %{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/QUICKSTART.md
+%doc %{_docdir}/%{name}/CONFIGURATION.md
 %attr(0750, dnas, dnas) %dir %{_sharedstatedir}/dnas
 %attr(0750, root, dnas) %dir %{_sysconfdir}/dnas
 

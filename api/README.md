@@ -294,4 +294,4 @@ histogram, assets, names, address history, a send form (asking for the API
 token, kept in `sessionStorage`, when the node has one), and in-browser SPV
 verification. `Handler()` returns the mux so tests can drive it with `httptest`.
 
-See the root README for the full table. Depends on `core` and `node`.
+See [docs/DESIGN.md](../docs/DESIGN.md#endpoint-reference) for the full endpoint table. Depends on `core` and `node`.

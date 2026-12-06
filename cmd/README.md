@@ -249,5 +249,5 @@ a signature onto — a devnet. A node now persists its peers,
 bans, and mempool beside the `-db` file and honors `DNAS_API_TOKEN` — which it
 **requires** before serving the API on a non-loopback address (`-insecure`
 overrides, with a warning); the spend
-tools send that token automatically when the env var is set. See the root README
-for the full flag list. Depends on all other modules.
+tools send that token automatically when the env var is set. See
+[docs/CONFIGURATION.md](../docs/CONFIGURATION.md) for the full flag list. Depends on all other modules.

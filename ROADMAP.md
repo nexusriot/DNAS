@@ -1,8 +1,8 @@
 # Roadmap
 
 This is the honest backlog of what DNAS does **not** do yet. For what it *does*
-do, see [README.md](README.md) and [DESIGN.md](DESIGN.md); the trade-offs behind
-each shortcut are catalogued in [DESIGN.md §21 "Known limitations"](DESIGN.md).
+do, see [README.md](README.md) and [docs/DESIGN.md](docs/DESIGN.md); the trade-offs behind
+each shortcut are catalogued in [docs/DESIGN.md §21 "Known limitations"](docs/DESIGN.md#21-known-limitations).
 
 Where DNAS stands today: the properties that separate a real coin from a demo are
 in place — **unbounded proof-of-work difficulty** (an LWMA-retargeted 256-bit

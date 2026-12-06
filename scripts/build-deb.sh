@@ -54,8 +54,8 @@ exec python3 /usr/share/dnas/dnas_gui.py "$@"
 EOF
 	chmod 0755 "$root/usr/bin/dnas-gui"
 
-	# Docs (README, quickstart, copyright, Debian changelog).
-	install -m 0644 README.md QUICKSTART.md "$root/usr/share/doc/dnas/"
+	# Docs (README, quickstart, configuration, copyright, Debian changelog).
+	install -m 0644 README.md QUICKSTART.md docs/CONFIGURATION.md "$root/usr/share/doc/dnas/"
 	cat > "$root/usr/share/doc/dnas/copyright" <<EOF
 DNAS ("Definitely Not A Scam")
 Upstream source: https://github.com/nexusriot/DNAS

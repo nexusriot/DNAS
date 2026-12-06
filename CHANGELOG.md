@@ -338,6 +338,28 @@ benchmarks found in them.
   name someone else holds) is admitted to the mempool and then never selected,
   so it sits there holding the sender's nonce until it expires or is replaced.
 
+### Docs
+
+- **The README is now a front page**: what DNAS is, a fresh explorer
+  screenshot, a regtest quick start, the clients, and an index of the other
+  documents. Everything else it held has moved:
+  - Configuration went to the new
+    [docs/CONFIGURATION.md](docs/CONFIGURATION.md): setting precedence, the
+    networks, every node flag, environment variables, the files a node writes,
+    and the build variables. The old flag table was missing six flags
+    (`-api-allowed-hosts`, `-insecure`, `-plaintext-wallet`, `-tls-cert`,
+    `-tls-key`, `-webhooksecret`) and gave the wrong `-api` default; the new
+    table is checked against `dnas node -h`.
+  - Design and reference material went to DESIGN.md, which moved to
+    [docs/DESIGN.md](docs/DESIGN.md). The section numbers code comments cite
+    as `§n` are unchanged; the README material went in as unnumbered
+    subsections (features at a glance, the endpoint and command-line
+    references, repository layout, make targets and CI, demo scripts).
+- The release tarball, `.deb` and RPM ship `CONFIGURATION.md` beside the
+  README and quickstart.
+- One new screenshot, `docs/screenshots/explorer.png`, replaces the two old
+  ones.
+
 ## 0.5.0 — unreleased
 
 Identity pinning and the light-client tip cross-check, and what a multi-node

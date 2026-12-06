@@ -63,7 +63,7 @@ for platform in $PLATFORMS; do
 
 	# Bundle the Python GUI and docs alongside the binaries.
 	cp gui/dnas_gui.py "$stage/"
-	cp README.md QUICKSTART.md "$stage/" 2>/dev/null || true
+	cp README.md QUICKSTART.md docs/CONFIGURATION.md "$stage/" 2>/dev/null || true
 
 	# A deterministic archive: fixed mtimes, no owner names, sorted entries, and
 	# a gzip stream with no timestamp of its own.
