@@ -185,7 +185,9 @@ func TestBlocksBehindTracksTheBestKnownHeight(t *testing.T) {
 	if n.BlocksBehind() != 0 {
 		t.Fatalf("a node nobody has told anything should be caught up, got %d", n.BlocksBehind())
 	}
-	n.noteBestHeight(10)
+	bp := &peer{id: "ahead"}
+	bp.noteBest(10) // a connected peer has proven height 10
+	n.addPeer(bp)
 	if got := n.BlocksBehind(); got != 10 {
 		t.Fatalf("BlocksBehind = %d, want 10", got)
 	}

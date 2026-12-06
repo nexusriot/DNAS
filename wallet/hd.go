@@ -56,3 +56,12 @@ func (h *HDWallet) DeriveLegacy(index uint32) *Wallet {
 	priv := ed25519.NewKeyFromSeed(seed)
 	return &Wallet{priv: priv, pub: priv.Public().(ed25519.PublicKey)}
 }
+
+// Wipe overwrites the BIP39 seed this wallet derives from. See Wallet.Wipe for
+// what that does and does not guarantee.
+func (h *HDWallet) Wipe() {
+	if h == nil {
+		return
+	}
+	zero(h.seed)
+}

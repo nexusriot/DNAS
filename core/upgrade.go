@@ -202,6 +202,49 @@ const UpgradeByteBaseFee = "bytebasefee"
 // lowercase. No wallet in this repository writes upper case.
 const UpgradeCanonicalWitness = "canonicalwitness"
 
+// UpgradeFilterFeePayer, once active, puts every transaction's fee payer
+// (Transaction.FeePayer) into the block's compact filter, alongside its sender
+// and recipients.
+//
+// Without it a sponsor is invisible to the filter: a block that debits a
+// sponsor's balance to pay someone else's fee does not match the sponsor's
+// address, so a light client that sponsors fees is told the block is "provably
+// absent" of its address when the block took coin from it. The address index
+// (addrindex.go) always counted the fee payer; the filter did not.
+//
+// It must be height-activated because the filter is consensus data. From
+// UpgradeFilterCommit on, a block header commits to the filter-header chain,
+// and every node's filter-header chain folds over every filter — so changing
+// which addresses a filter contains changes a committed root, and nodes that
+// disagree about it disagree about which headers are valid. Below the
+// activation height filters are built exactly as before, so an existing chain
+// and its committed roots replay unchanged.
+const UpgradeFilterFeePayer = "filterfeepayer"
+
+// UpgradeAssetSupply, once active, tracks every asset's TOTAL supply in the
+// committed state and lets an issuer give up minting for good.
+//
+// Until it activates, the only cap on minting is on the ISSUER'S OWN holding
+// (MaxAssetSupply): units it transferred away stop counting, so an issuer can
+// mint to the cap, hand it out, and mint again — the total is unbounded, and
+// nothing a holder can verify says otherwise. From the activation height:
+//
+//   - an issuance creates a supply record (a reserved state key, committed by
+//     the state root like a name record) holding the issuer and the total;
+//   - a mint is refused if it would take the TOTAL past MaxAssetSupply, or if
+//     the asset is fixed; a burn lowers the total;
+//   - a new asset operation, AssetOpSeal ("seal"), permanently fixes the
+//     supply: no mint is ever accepted again. A non-fungible issuance is
+//     recorded as fixed from the start.
+//
+// Assets issued BEFORE the activation height have no record — their total was
+// never committed and cannot be reconstructed from the state — so they keep
+// the old holding-capped mint rule and cannot be sealed. That limitation is
+// documented in DESIGN §21. Height-activated because it is both a tightening
+// (a mint that was valid becomes invalid) and a loosening (a new operation),
+// and it adds entries to the state root.
+const UpgradeAssetSupply = "assetsupply"
+
 var (
 	upgradesMu sync.RWMutex
 	upgrades   = map[string]uint64{}
@@ -214,7 +257,7 @@ var (
 var knownUpgrades = []string{UpgradeDustLimit, UpgradeMultiOutput, UpgradeVault,
 	UpgradeFeeSponsor, UpgradeCheckedAddresses, UpgradeUniqueCoinbase, UpgradeAssetOps,
 	UpgradeFilterCommit, UpgradeHistoryRoot, UpgradeNonFungible, UpgradeNameService, UpgradeScript,
-	UpgradeByteBaseFee, UpgradeCanonicalWitness}
+	UpgradeByteBaseFee, UpgradeCanonicalWitness, UpgradeFilterFeePayer, UpgradeAssetSupply}
 
 // Upgrades lists the upgrade names this build understands.
 func Upgrades() []string { return append([]string(nil), knownUpgrades...) }

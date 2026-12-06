@@ -56,10 +56,11 @@ func TestChangelogLeadsWithTheCurrentVersion(t *testing.T) {
 	version := strings.TrimSpace(readRepoFile(t, "VERSION"))
 	changelog := readRepoFile(t, "CHANGELOG.md")
 
-	// The first "## " heading is the newest release.
+	// The first "## " heading is the newest release. An "## Unreleased" section
+	// above it collects changes not yet assigned to a version and is skipped.
 	var first string
 	for _, line := range strings.Split(changelog, "\n") {
-		if strings.HasPrefix(line, "## ") {
+		if strings.HasPrefix(line, "## ") && !strings.HasPrefix(strings.TrimPrefix(line, "## "), "Unreleased") {
 			first = strings.TrimPrefix(line, "## ")
 			break
 		}

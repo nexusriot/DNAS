@@ -123,7 +123,7 @@ func TestRangedSyncAppliesBlocks(t *testing.T) {
 
 	dst, _, _ := testNode(t)
 	p, _ := bufPeer()
-	dst.onBlocks(p, blocks)
+	deliverBlocks(dst, p, blocks)
 	if dst.chain.Height() != 4 {
 		t.Fatalf("node should have synced to height 4, got %d", dst.chain.Height())
 	}
@@ -147,7 +147,7 @@ func TestOnBlocksReorgsOntoFork(t *testing.T) {
 	ys := mineBlocks(t, y, other, 2) // fork suffix at heights 2 and 3
 
 	p, _ := bufPeer()
-	n.onBlocks(p, ys)
+	deliverBlocks(n, p, ys)
 	if n.chain.Height() != 3 {
 		t.Fatalf("node should reorg to height 3, got %d", n.chain.Height())
 	}

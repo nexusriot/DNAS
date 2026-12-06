@@ -218,7 +218,10 @@ func (bc *Blockchain) BlockBodyAt(height uint64) (Block, error) {
 	if height >= uint64(len(bc.blocks)) {
 		return Block{}, fmt.Errorf("no block at height %d", height)
 	}
-	b := bc.bodyLocked(height)
+	b, err := bc.bodyLockedErr(height)
+	if err != nil {
+		return Block{}, err // ErrBodyUnavailable: offloaded, but unreadable
+	}
 	if b.IsPlaceholder() {
 		return Block{}, fmt.Errorf("%w (height %d; bodies start at %d)", ErrPrunedBody, height, bc.bodyHeightLocked())
 	}

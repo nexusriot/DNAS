@@ -72,12 +72,20 @@ func (f BlockFilter) keySeed() string {
 }
 
 // blockAddresses returns the sorted, de-duplicated set of addresses a block
-// touches: every recipient plus every (non-coinbase) sender.
+// touches: every recipient plus every (non-coinbase) sender — and, from
+// UpgradeFilterFeePayer on, every fee sponsor, whose balance the block debits
+// just as surely as a sender's. The gate is the block's own height, so a
+// filter (and every filter-header root folded over it) is the same on every
+// node and the same as it always was below the activation.
 func blockAddresses(b Block) []string {
 	set := make(map[string]struct{})
+	withPayer := IsUpgradeActive(UpgradeFilterFeePayer, b.Index)
 	for _, tx := range b.Transactions {
 		if !tx.IsCoinbase() {
 			set[tx.From] = struct{}{}
+		}
+		if withPayer && tx.IsSponsored() {
+			set[tx.FeePayer] = struct{}{}
 		}
 		if tx.To != "" {
 			set[tx.To] = struct{}{}

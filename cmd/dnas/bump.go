@@ -150,7 +150,7 @@ func (sw *SPVWallet) bumpOrCancel(base, keyFile string, args []string, cancel bo
 		fmt.Printf("usage: dnas spv -api URL wallet -key FILE %s <txhash> [fee]\n", verb)
 		return
 	}
-	w, _, err := wallet.LoadOrCreateEncrypted(keyFile, walletPassphrase())
+	w, _, err := openKeyFile(keyFile)
 	if err != nil {
 		fmt.Println("key error:", err)
 		return

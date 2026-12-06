@@ -80,7 +80,8 @@ func (t Transaction) IsNameOp() bool { return t.Name != nil }
 // isEmpty reports whether an account entry holds nothing at all. Used to drop
 // a released name record rather than store a husk of one.
 func (a Account) isEmpty() bool {
-	return a.Balance == 0 && a.Nonce == 0 && len(a.Assets) == 0 && a.Owner == "" && a.Expires == 0
+	return a.Balance == 0 && a.Nonce == 0 && len(a.Assets) == 0 && a.Owner == "" && a.Expires == 0 &&
+		a.Supply == 0 && !a.Fixed
 }
 
 // nameStateKey is where a name's record lives in the account map.
@@ -144,7 +145,7 @@ func (n *NameOp) Validate() error {
 	default:
 		return fmt.Errorf("unknown name operation %q", n.Op)
 	}
-	if n.Target != "" && isNameKey(n.Target) {
+	if n.Target != "" && isReservedKey(n.Target) {
 		return errors.New("a name cannot be pointed at a name record")
 	}
 	return nil

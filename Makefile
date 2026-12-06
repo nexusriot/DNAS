@@ -19,6 +19,13 @@ GODIRS    := core node api cmd wallet e2e
 PLATFORMS ?= linux/amd64 linux/arm64
 ARCHES    ?= amd64 arm64
 
+# Fuzzing budget per target, and which packages to fuzz (make fuzz).
+FUZZTIME  ?= 30s
+FUZZPKGS  ?= ./core ./wallet
+# Static-analysis tools, pinned so `make lint` / `make vulncheck` match CI.
+GOLANGCI_LINT ?= github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+GOVULNCHECK   ?= golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
 # Containerized e2e. The run gets its own loopback and nothing else: no network,
 # no writable filesystem outside a tmpfs for the nodes' data directories, no
 # privileges. Whatever passes in there passed without touching the host, so a
@@ -32,7 +39,7 @@ E2E_DOCKER_RUN := --rm --init --network none --read-only \
 # Pass computed settings down to the build/packaging scripts.
 export VERSION PLATFORMS ARCHES GO
 
-.PHONY: all build dnas tui wasm test test-race test-upgrades bench bench-update bench-check verify-reproducible e2e e2e-docker e2e-docker-shell vet fmt dist deb rpm demo install uninstall clean version help
+.PHONY: all build dnas tui wasm test test-race test-upgrades bench bench-update bench-check fuzz lint vulncheck verify-reproducible e2e e2e-docker e2e-docker-shell vet fmt dist deb rpm demo install uninstall clean version help
 
 all: build
 
@@ -109,6 +116,29 @@ bench-update:
 ## bench-check: fail if a benchmark regressed past the baseline threshold
 bench-check:
 	./scripts/bench.sh --check
+
+## fuzz: run every fuzz target for FUZZTIME each (default 30s; see scripts/fuzz.sh)
+# go test -fuzz takes one target per run, so the script enumerates them with
+# `go test -list` and fuzzes each in turn. Crashers land in testdata/fuzz/.
+fuzz:
+	FUZZTIME=$(FUZZTIME) FUZZPKGS="$(FUZZPKGS)" ./scripts/fuzz.sh
+
+## lint: golangci-lint across the Go modules (config: .golangci.yml)
+# Run through `go run` at a pinned version so a local run and CI agree and
+# nothing has to be installed first.
+lint:
+	$(GO) run $(GOLANGCI_LINT) run $(GOMODS) ./e2e/...
+	cd tui && $(GO) run $(GOLANGCI_LINT) run --config ../.golangci.yml ./...
+
+## vulncheck: report known vulnerabilities reachable from the Go modules (and tui)
+# govulncheck does not understand go.work, so it runs once per module directory.
+# Standard-library findings depend on the toolchain doing the scan: build with
+# the latest patch release of the go directive's minor version, as CI does.
+vulncheck:
+	@set -e; for d in core node api cmd wallet tui; do \
+		echo "== govulncheck $$d"; \
+		(cd $$d && $(GO) run $(GOVULNCHECK) ./...); \
+	done
 
 ## e2e: run the black-box end-to-end suite against a binary built from this tree
 e2e:

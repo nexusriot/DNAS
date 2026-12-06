@@ -1,10 +1,14 @@
 package node
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -201,5 +205,122 @@ func TestNodeEventsReachWebhooks(t *testing.T) {
 	}
 	if !waitFor(5*time.Second, func() bool { return atomic.LoadInt64(&delivered) > 0 }) {
 		t.Fatal("the webhook received nothing")
+	}
+}
+
+// One receiver that never answers must not stall delivery to the others. With a
+// single shared queue the healthy receiver waited out the dead one's whole
+// timeout-and-retry schedule for every event.
+func TestWebhookDeadReceiverDoesNotStallOthers(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // a blackhole: holds every request open
+	}))
+	defer slow.Close()
+	defer close(release)
+
+	var got int64
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&got, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fast.Close()
+
+	quit := make(chan struct{})
+	defer close(quit)
+	// The dead receiver is listed FIRST, which is the order that stalled the old
+	// shared loop.
+	s := newWebhookSender([]string{slow.URL, fast.URL}, quit,
+		func() string { return "regtest" }, func() uint64 { return 1 })
+	go s.run()
+
+	for i := 0; i < 3; i++ {
+		s.notify(Event{Type: "block", Height: uint64(i)})
+	}
+	if !waitFor(2*time.Second, func() bool { return atomic.LoadInt64(&got) == 3 }) {
+		t.Fatalf("healthy receiver got %d of 3 events while another was dead", atomic.LoadInt64(&got))
+	}
+}
+
+// With a secret configured, every delivery is signed over its timestamp and its
+// exact body bytes, and the receiver-side check accepts it.
+func TestWebhookDeliveriesAreSigned(t *testing.T) {
+	secret := []byte("s3cret")
+	type seen struct {
+		ts, sig string
+		body    []byte
+	}
+	ch := make(chan seen, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ch <- seen{r.Header.Get(WebhookTimestampHeader), r.Header.Get(WebhookSignatureHeader), body}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	quit := make(chan struct{})
+	defer close(quit)
+	s := newWebhookSender([]string{srv.URL}, quit, func() string { return "regtest" },
+		func() uint64 { return 1 }).withSecret(string(secret))
+	go s.run()
+	s.notify(Event{Type: "block", Height: 1})
+
+	var d seen
+	select {
+	case d = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no delivery")
+	}
+	if d.ts == "" || !strings.HasPrefix(d.sig, "sha256=") {
+		t.Fatalf("delivery not signed: ts=%q sig=%q", d.ts, d.sig)
+	}
+	// The scheme, spelled out independently of SignWebhook.
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(d.ts + "." + string(d.body)))
+	if want := "sha256=" + hex.EncodeToString(mac.Sum(nil)); d.sig != want {
+		t.Fatalf("signature %q, want %q", d.sig, want)
+	}
+	now := time.Now()
+	if !VerifyWebhook(secret, d.ts, d.sig, d.body, now, 5*time.Minute) {
+		t.Fatal("VerifyWebhook refused a genuine delivery")
+	}
+	tampered := append([]byte(nil), d.body...)
+	tampered[len(tampered)-2] ^= 1
+	if VerifyWebhook(secret, d.ts, d.sig, tampered, now, 5*time.Minute) {
+		t.Fatal("VerifyWebhook accepted a tampered body")
+	}
+	if VerifyWebhook([]byte("other"), d.ts, d.sig, d.body, now, 5*time.Minute) {
+		t.Fatal("VerifyWebhook accepted the wrong secret")
+	}
+	if VerifyWebhook(secret, d.ts, d.sig, d.body, now.Add(time.Hour), 5*time.Minute) {
+		t.Fatal("VerifyWebhook accepted a stale (replayed) delivery")
+	}
+}
+
+// Without a secret, deliveries carry no signature headers at all.
+func TestWebhookUnsignedWithoutSecret(t *testing.T) {
+	ch := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch <- r.Header.Get(WebhookSignatureHeader) + r.Header.Get(WebhookTimestampHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	quit := make(chan struct{})
+	defer close(quit)
+	s := newWebhookSender([]string{srv.URL}, quit, func() string { return "regtest" },
+		func() uint64 { return 1 }).withSecret("")
+	s.deliver(srv.URL, []byte(`{}`))
+	if h := <-ch; h != "" {
+		t.Fatalf("unsigned sender sent signature headers %q", h)
+	}
+}
+
+// The node wires Config.WebhookSecret through to the sender.
+func TestNodeWebhookSecretConfigured(t *testing.T) {
+	n := New(Config{ListenAddr: "127.0.0.1:0", Webhooks: []string{"http://127.0.0.1:1"}, WebhookSecret: "k"},
+		core.NewBlockchain(), core.NewMempool(), nil)
+	defer n.Shutdown()
+	if string(n.webhooks.secret) != "k" {
+		t.Fatalf("secret not wired: %q", n.webhooks.secret)
 	}
 }

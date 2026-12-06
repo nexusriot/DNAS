@@ -214,3 +214,21 @@ groups:
             Cold reads are failing (a read error, or a record that does not match
             its header). Bodies below the -offload window are being reported as
             unavailable. Stop the node and run `dnas db verify -db <store>`.
+
+      # The state root is computed incrementally against a bounded cache of trie
+      # nodes; a commit that misses it rebuilds the root from the whole ledger,
+      # which costs time proportional to every account there is. A handful after
+      # a restart or a deep reorg is normal. A steady stream means the live trie
+      # no longer fits the cache, and every block is paying the full rebuild:
+      # block validation and mining slow down as the ledger grows, with nothing
+      # else reporting a problem.
+      - alert: DnasTrieCacheThrashing
+        expr: increase(dnas_trie_rebuilds_total[1h]) > 10
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "DNAS node {{ $labels.instance }} keeps rebuilding the state root from the whole ledger"
+          description: >-
+            {{ $value }} block commits in the last hour missed the trie cache.
+            The live trie has outgrown it (dnas_trie_cache_nodes is at the
+            cap). Give the node a disk trie cache: -triecache <slots>.

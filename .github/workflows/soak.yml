@@ -1,0 +1,54 @@
+name: Soak (nightly)
+
+# The adversarial network soak (node/soak_test.go) for real: honest nodes plus a
+# withholding miner, a slow/stalling block server and a spammer, under random
+# mining, partitions, latency and churn. The ordinary test run does a few seconds
+# of it; this is the run long enough for a slow leak or a rare wedge to show.
+#
+# A failure logs its seed. Replay it locally with
+#   DNAS_SOAK=<same duration> DNAS_SOAK_SEED=<seed> go test ./node -run TestSoakAdversarialNetwork -v
+
+on:
+  schedule:
+    - cron: "41 2 * * *" # 02:41 UTC daily
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Soak duration (Go duration, e.g. 45m, 3h)"
+        required: false
+        default: "45m"
+      seed:
+        description: "Replay a seed (empty for a fresh one)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+
+      - name: soak
+        env:
+          DNAS_SOAK: ${{ inputs.duration || '45m' }}
+          DNAS_SOAK_SEED: ${{ inputs.seed }}
+        run: go test ./node -run 'TestSoakAdversarialNetwork|TestSimSyncAroundSlowAndStallingPeers' -count=1 -v -timeout 6h 2>&1 | tee soak.log
+
+      - name: upload log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-log
+          path: soak.log

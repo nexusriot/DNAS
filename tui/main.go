@@ -568,7 +568,7 @@ func spawnNode(bin, apiAddr string) (func(), error) {
 	}
 	logf, _ := os.Create(filepath.Join(dir, "node.log"))
 	cmd := exec.Command(bin, "node",
-		"-api", apiAddr, "-listen", ":0",
+		"-api", apiAddr, "-listen", ":0", "-plaintext-wallet",
 		"-db", filepath.Join(dir, "chain.db"),
 		"-wallet", filepath.Join(dir, "wallet.json"))
 	cmd.Stdout, cmd.Stderr = logf, logf

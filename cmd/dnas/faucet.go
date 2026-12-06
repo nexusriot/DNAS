@@ -8,7 +8,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
+	"github.com/nexusriot/DNAS/node"
 	"github.com/nexusriot/DNAS/wallet"
 )
 
@@ -48,12 +50,45 @@ func runFaucet(args []string) {
 	// public testnet's — while DNAS_API_TOKEN holds the key to one's own. So the
 	// token goes only to a node on this machine; a remote faucet that wants a
 	// token is the operator's own, and `dnas send` funds from it just as well.
-	if err := postJSONInto(base+"/faucet", map[string]string{"address": target}, &res, isLoopback(*apiAddr)); err != nil {
+	req := map[string]string{"address": target}
+	// A faucet that wants proof of work hands out a challenge; one that does not
+	// (regtest, or a node too old to know about it) answers 0 bits or 404, and
+	// the request goes without.
+	if ch, ok := fetchFaucetChallenge(base); ok && ch.Bits > 0 {
+		fmt.Printf("solving the faucet's proof of work (%d bits)...\n", ch.Bits)
+		started := time.Now()
+		req["challenge"] = ch.Challenge
+		req["nonce"] = node.SolveFaucetPoW(ch.Challenge, target, ch.Bits)
+		fmt.Printf("solved in %s\n", time.Since(started).Round(time.Millisecond))
+	}
+	if err := postJSONInto(base+"/faucet", req, &res, isLoopback(*apiAddr)); err != nil {
 		log.Fatalf("faucet: %v", err)
 	}
 	fmt.Printf("faucet sent %s to %s (%s)\n", res.AmountFmt, res.To, short(res.Hash))
 	fmt.Printf("one payout per %s per address and per requester\n", res.Cooldown)
-	fmt.Printf("watch it confirm: dnas spv -api %s verify %s\n", *apiAddr, res.Hash)
+	// Not against *apiAddr: a hosted faucet (-faucetlisten) serves only the
+	// faucet routes, so the proof request would get a 404. Any synced node can
+	// verify it.
+	fmt.Printf("watch it confirm (against your own node's API): dnas spv -api <node-api> verify %s\n", res.Hash)
+}
+
+// fetchFaucetChallenge asks a faucet for a proof-of-work challenge. ok is false
+// when the node offers none (an older node, or no faucet), in which case the
+// claim is sent without one and the node's answer says what went wrong.
+func fetchFaucetChallenge(base string) (node.FaucetChallenge, bool) {
+	var ch node.FaucetChallenge
+	resp, err := spvHTTP.Get(base + "/faucet/challenge")
+	if err != nil {
+		return ch, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ch, false
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ch); err != nil {
+		return ch, false
+	}
+	return ch, true
 }
 
 // postJSONInto is postJSON that also decodes the node's reply. postJSON discards

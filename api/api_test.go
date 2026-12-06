@@ -239,7 +239,31 @@ func TestHTLCAddressEndpoint(t *testing.T) {
 }
 
 func TestWalletHDEndpoint(t *testing.T) {
-	srv, _, _ := testServer(t)
+	// A node with no token refuses the endpoint outright: it handles a seed.
+	open, _, _ := testServer(t)
+	if m, code := postObj(t, open.URL+"/wallet/hd", map[string]any{"count": 1}); code != http.StatusForbidden {
+		t.Fatalf("/wallet/hd on a node with no token = %d (%v), want 403", code, m)
+	}
+
+	w0, _ := wallet.New()
+	n := node.New(node.Config{ListenAddr: ":0"}, core.NewBlockchain(), core.NewMempool(), w0)
+	srv := httptest.NewServer(api.NewWithToken(n, "tok").Handler())
+	t.Cleanup(srv.Close)
+	postObj := func(t *testing.T, url string, body any) (map[string]any, int) {
+		t.Helper()
+		data, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&m)
+		return m, resp.StatusCode
+	}
 
 	// Generate a fresh HD wallet (empty mnemonic mints one).
 	gen, code := postObj(t, srv.URL+"/wallet/hd", map[string]any{"count": 3})
@@ -615,6 +639,7 @@ func TestAPIAuth(t *testing.T) {
 	send := func(auth string) int {
 		body := fmt.Sprintf(`{"to":%q,"amount":100000000}`, bob.Address())
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/send", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		if auth != "" {
 			req.Header.Set("Authorization", auth)
 		}
@@ -638,6 +663,7 @@ func TestAPIAuth(t *testing.T) {
 
 	// /mine is also guarded.
 	mreq, _ := http.NewRequest(http.MethodPost, srv.URL+"/mine", strings.NewReader(`{"on":true}`))
+	mreq.Header.Set("Content-Type", "application/json")
 	r, _ := http.DefaultClient.Do(mreq)
 	r.Body.Close()
 	if r.StatusCode != http.StatusUnauthorized {

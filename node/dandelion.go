@@ -100,6 +100,17 @@ func (d *dandelion) cancelEmbargo(hash string) {
 	}
 }
 
+// inStem reports whether a transaction is still in its stem phase here: it
+// was forwarded (or originated) on the stem and has not been seen fluffing
+// nor fluffed by its embargo. Such a transaction is not served to anyone who
+// asks (getmempool, gettx): until it fluffs, only the stem should know it.
+func (d *dandelion) inStem(hash string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.embargoes[hash]
+	return ok
+}
+
 // stopAll cancels every armed embargo timer (called on shutdown).
 func (d *dandelion) stopAll() {
 	d.mu.Lock()

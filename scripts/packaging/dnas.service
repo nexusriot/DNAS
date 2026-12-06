@@ -26,7 +26,10 @@ User=dnas
 Group=dnas
 WorkingDirectory=/var/lib/dnas
 
-# DNAS_API_TOKEN goes here. The file should be 0640 root:dnas.
+# DNAS_API_TOKEN goes here, and so does DNAS_WALLET_PASSPHRASE: new key files
+# are encrypted by default, and a service has no terminal to be asked on, so
+# without it the first start refuses to create the wallet (or set
+# DNAS_WALLET_PLAINTEXT=1 to opt out). The file should be 0640 root:dnas.
 EnvironmentFile=-/etc/dnas/node.env
 
 ExecStart=/usr/bin/dnas node -config /etc/dnas/node.json -db /var/lib/dnas/chain.db \

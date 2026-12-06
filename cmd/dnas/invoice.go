@@ -167,7 +167,7 @@ func invoiceNew(args []string) {
 		addr, seedCreated = a, created
 		derived = &invoiceDerivation{SeedFile: *seedFile, Index: index}
 	case *keyFile != "":
-		w, _, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+		w, _, err := openKeyFile(*keyFile)
 		if err != nil {
 			log.Fatalf("key: %v", err)
 		}
@@ -228,7 +228,7 @@ func writeInvoice(path string, inv invoiceFile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return wallet.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // readInvoice loads an invoice and switches to its network, so the payer and the

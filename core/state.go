@@ -40,6 +40,11 @@ func stateLeaf(addr string, acc Account) string {
 	if acc.Owner != "" || acc.Expires != 0 {
 		s = fmt.Sprintf("%s|owner:%s|expires:%d", s, acc.Owner, acc.Expires)
 	}
+	// An asset supply record commits its total and whether it is fixed.
+	// Appended only when set, so no existing leaf changes.
+	if acc.Supply != 0 || acc.Fixed {
+		s = fmt.Sprintf("%s|supply:%d|fixed:%t", s, acc.Supply, acc.Fixed)
+	}
 	return hashBytes([]byte(s))
 }
 
@@ -74,15 +79,52 @@ func stateRootInto(cache NodeStore, state StateDB) string {
 	return stateTrieWarming(cache, state).Root()
 }
 
-// stateTrieWarming builds the state trie, warming cache as it goes.
+// stateTrieWarming builds the state trie and warms cache with it.
 //
 // It does NOT build directly into the cache. A build reads back the
 // intermediate nodes it has just written, and a bounded cache may have evicted
 // them by then — so building into one can fail on a trie it is itself in the
 // middle of constructing. The authoritative store for the build is therefore
 // unbounded and private to it, and the cache only ever receives copies.
+//
+// And only copies of the FINISHED trie. Inserting the accounts one at a time
+// rewrites each one's path, so a build writes roughly depth-many versions of
+// the trie for every live node; every node used to be copied into the cache as
+// it was written. Past ~18k accounts that is more than the default cache holds:
+// the build's own discarded versions evicted the live trie it had just built,
+// the next block missed and rebuilt again, and from then on EVERY block paid
+// for a whole-ledger rebuild. Copying what the final root reaches is one pass
+// over the live trie, and it leaves the cache holding exactly that.
 func stateTrieWarming(cache NodeStore, state StateDB) *Trie {
-	return stateTrieInto(&teeNodeStore{build: NewMemNodeStore(), cache: cache}, state)
+	build := NewMemNodeStore()
+	t := stateTrieInto(build, state)
+	copyReachable(build, cache, t.Root())
+	return NewTrie(&teeNodeStore{build: build, cache: cache}, t.Root())
+}
+
+// copyReachable writes every node reachable from root in src into dst. src is
+// a complete store a trie was just built in, so a missing node there is a bug
+// in the build, not a cache miss; it is skipped rather than panicking because
+// dst is only a cache and an incomplete copy is merely slower later.
+func copyReachable(src, dst NodeStore, root string) {
+	stack := []string{root}
+	for len(stack) > 0 {
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if h == emptyNodeHash {
+			continue
+		}
+		data, ok := src.GetNode(h)
+		if !ok {
+			continue
+		}
+		_ = dst.PutNode(h, data)
+		n, err := decodeNode(data)
+		if err != nil || n.leaf {
+			continue
+		}
+		stack = append(stack, n.left, n.right)
+	}
 }
 
 // teeNodeStore reads from an authoritative store first and writes to both. It

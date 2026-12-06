@@ -2,6 +2,7 @@ package node
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -32,9 +33,11 @@ func TestOutOfOrderBlocksStillConnect(t *testing.T) {
 	blocks := chainOfBlocks(t, 6)
 	n, _, _ := testNode(t)
 	p, _ := recordingPeer(t)
+	// The headers are what ranges are cut from and what the pool admits against.
+	noteHeadersOf(n, blocks)
 
 	// Deliver everything except the first block: none can connect yet.
-	n.onBlocks(p, blocks[1:])
+	deliverBlocks(n, p, blocks[1:])
 	if got := n.chain.Height(); got != 0 {
 		t.Fatalf("height = %d before the parent arrived, want 0", got)
 	}
@@ -43,7 +46,7 @@ func TestOutOfOrderBlocksStillConnect(t *testing.T) {
 	}
 
 	// The missing parent unlocks the whole run in one go.
-	n.onBlocks(p, blocks[:1])
+	deliverBlocks(n, p, blocks[:1])
 	if got := n.chain.Height(); got != uint64(len(blocks)) {
 		t.Fatalf("height = %d after the parent arrived, want %d", got, len(blocks))
 	}
@@ -66,16 +69,26 @@ func TestOrphanPoolIsBoundedAndPicky(t *testing.T) {
 
 	n, _, _ := testNode(t)
 	p, _ := recordingPeer(t)
+	noteHeadersOf(n, blocks)
 	junk := blocks[2]
 	junk.Nonce++ // breaks the proof of work
-	if n.bufferOrphan(junk) {
+	if n.bufferOrphan(junk, p) {
 		t.Fatal("buffered a block with invalid proof of work")
 	}
 	// A block at or below our tip is a fork, not an orphan, and is not buffered.
-	n.onBlocks(p, blocks[:1])
-	if n.bufferOrphan(blocks[0]) {
+	deliverBlocks(n, p, blocks[:1])
+	if n.bufferOrphan(blocks[0], p) {
 		t.Fatal("buffered a block we already have")
 	}
+}
+
+// noteHeadersOf records blocks' headers as validated, as onHeaders would.
+func noteHeadersOf(n *Node, blocks []core.Block) {
+	hs := make([]core.Header, len(blocks))
+	for i := range blocks {
+		hs[i] = blocks[i].Header()
+	}
+	n.noteValidHeaders(hs)
 }
 
 // A peer that accepts a ranged block request and never answers used to stall sync
@@ -104,7 +117,7 @@ func TestStalledPeerIsDroppedAndItsSlotFreed(t *testing.T) {
 	// A peer that answers keeps its good standing and frees its slot.
 	good := &peer{id: "good-peer"}
 	n.trackRequest(good, 11, 20)
-	n.onBlocks(good, nil)
+	n.handleMessage(good, Message{Type: MsgBlocks, From: 11})
 	n.syncMu.Lock()
 	left = len(n.inflight)
 	n.syncMu.Unlock()
@@ -116,23 +129,28 @@ func TestStalledPeerIsDroppedAndItsSlotFreed(t *testing.T) {
 	}
 }
 
-// Announced heights drive the sync loop: without them it cannot tell that it is
-// behind, and never asks for anything.
-func TestBestHeightTracksAnnouncements(t *testing.T) {
+// The best height is what CONNECTED peers have PROVEN. A bare announcement
+// proves nothing and must not move it (it used to, permanently); a proven
+// height does; and a peer's claim leaves with the peer.
+func TestBestHeightTracksProvenHeightsOfConnectedPeers(t *testing.T) {
 	n, _, _ := testNode(t)
 	if got := n.bestKnownHeight(); got != 0 {
 		t.Fatalf("initial best height = %d, want 0", got)
 	}
-	n.noteBestHeight(42)
-	n.noteBestHeight(7) // a lower announcement must not lower it
+	p, _ := recordingPeer(t)
+	n.addPeer(p)
+	n.handleMessage(p, Message{Type: MsgInv, Index: 100, Hash: "abc"})
+	if got := n.bestKnownHeight(); got != 0 {
+		t.Fatalf("an unproven inv raised the best height to %d", got)
+	}
+	p.noteBest(42)
+	p.noteBest(7) // a lower proof must not lower it
 	if got := n.bestKnownHeight(); got != 42 {
 		t.Fatalf("best height = %d, want 42", got)
 	}
-	// An inv announcement feeds it too.
-	p, _ := recordingPeer(t)
-	n.handleMessage(p, Message{Type: MsgInv, Index: 100, Hash: "abc"})
-	if got := n.bestKnownHeight(); got != 100 {
-		t.Fatalf("best height after inv = %d, want 100", got)
+	n.removePeer(p)
+	if got := n.bestKnownHeight(); got != 0 {
+		t.Fatalf("best height after the peer left = %d, want 0", got)
 	}
 }
 
@@ -141,9 +159,9 @@ func TestBestHeightTracksAnnouncements(t *testing.T) {
 // upload speed.
 func TestParallelRangesRequestedFromIdlePeers(t *testing.T) {
 	n, _, _ := testNode(t)
-	n.noteBestHeight(5000)
-
+	seedValidHeaders(n, 1, 5000)
 	busy := &peer{id: "busy"}
+	busy.noteBest(5000)
 	n.trackRequest(busy, 1, uint64(maxBlocksBatch))
 
 	// Two idle peers, each backed by a pipe we can read the request off.
@@ -196,12 +214,22 @@ func TestNoRequestsWhenCaughtUp(t *testing.T) {
 	n, _, _ := testNode(t)
 	p, msgs := recordingPeer(t)
 	n.addPeer(p)
-	n.noteBestHeight(0)
 	n.requestMoreBlocks()
 	select {
 	case m := <-msgs:
 		t.Fatalf("a caught-up node sent %s", m.Type)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// seedValidHeaders records made-up validated headers for heights [from, to], as
+// onHeaders would after checking a real batch: the scheduler only asks for
+// bodies a validated header names.
+func seedValidHeaders(n *Node, from, to uint64) {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	for h := from; h <= to; h++ {
+		n.validHdrs[h] = fmt.Sprintf("hdr-%d", h)
 	}
 }
 
@@ -349,10 +377,11 @@ func TestDialBackoffResetsAfterAGoodConnection(t *testing.T) {
 // ask it for the same window again on the next tick.
 func TestEmptyBlocksAnswerFreesTheSlotWithoutPenalty(t *testing.T) {
 	n, _, _ := testNode(t)
-	n.noteBestHeight(50)
 	p, msgs := recordingPeer(t)
+	p.noteBest(50)
 	p.id = "behind-peer"
 	n.addPeer(p)
+	seedValidHeaders(n, 1, 50)
 
 	n.requestMoreBlocks()
 	var asked Message

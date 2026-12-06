@@ -489,7 +489,7 @@ func TestConsoleAnswersTheReadCommands(t *testing.T) {
 	// -console forces the prompt on: a pipe is not a terminal, so without it the
 	// console is unreachable to anything but a human at a keyboard.
 	out := n.cliStdin(script, "node", "-console", "-network", "regtest",
-		"-db", "console.db", "-api", ":0", "-listen", ":0", "-wallet", "console-wallet.json")
+		"-db", "console.db", "-api", "127.0.0.1:0", "-listen", ":0", "-wallet", "console-wallet.json")
 	for _, want := range []string{"minted", "no assets have been issued", "NOT READY",
 		"0 reorg(s)", "not pruning", "no webhooks configured", "mining is false"} {
 		if !strings.Contains(out, want) {

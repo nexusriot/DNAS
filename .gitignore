@@ -88,6 +88,8 @@ settlement*.json
 /dnas
 /dnas-tui
 /dnas-race
+# `go build` run inside cmd/dnas names its output after the directory
+cmd/dnas/dnas
 tui/dnas-tui
 tui/tui
 /bin/
@@ -135,6 +137,17 @@ Thumbs.db
 # keep the shared .claude/launch.json committed; ignore per-user local settings
 .claude/settings.local.json
 .claude/*.local.json
+# agent worktrees (EnterWorktree / isolation: worktree) are full checkouts
+.claude/worktrees/
+
+# ---- Serena (MCP code-navigation tool) ----
+# per-user project config, memories and cache
+.serena/
+
+# ---- Remote test output ----
+# scripts/remote-e2e.sh writes ./remote-e2e-<label>/ (logs, binaries, a node's
+# chain and wallet) unless OUT points elsewhere
+/remote-e2e-*/
 
 
 # Browser verification bundle, produced by `make wasm` (see api/wasmdist/README.md).

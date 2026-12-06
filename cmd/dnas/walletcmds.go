@@ -232,7 +232,13 @@ func walletPassphraseCmd(path string, args []string) {
 	remove := fs.Bool("remove", false, "decrypt the file instead: store the key in the clear")
 	_ = fs.Parse(args)
 
-	old := walletPassphrase()
+	old, err := keyPassphrase(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if enc, _, _ := wallet.IsEncryptedFile(path); !enc {
+		old = "" // a plaintext file: there is no old passphrase to check against
+	}
 	w, err := loadWalletWith(path, old)
 	if err != nil {
 		log.Fatalf("open %s: %v", path, err)
@@ -295,6 +301,11 @@ func readNewPassphrase() (string, error) {
 	if env := os.Getenv("DNAS_NEW_WALLET_PASSPHRASE"); env != "" {
 		return env, nil
 	}
+	if promptAvailable() {
+		// On a terminal, with echo off; piped input below stays line-based so a
+		// script can still drive it.
+		return promptNewPassphrase("new passphrase")
+	}
 	fmt.Print("new passphrase: ")
 	first, err := readLine()
 	if err != nil {
@@ -341,10 +352,11 @@ var backupNames = []string{
 
 func runBackup(args []string) {
 	if len(args) == 0 {
-		fmt.Println(`usage: dnas backup <save | list | restore> [flags]
+		fmt.Println(`usage: dnas backup <save | list | restore | verify> [flags]
   save    [-d DIR] [-o FILE] [-add F]   encrypt the irreplaceable files into one bundle
   list    -in FILE                      what a bundle holds (decrypts it; writes nothing)
   restore -in FILE [-d DIR]             write them back, refusing to overwrite
+  verify  -in FILE                      rehearse a restore: decrypt, open every key, write nothing
 the passphrase comes from DNAS_BACKUP_PASSPHRASE, or is asked for on stdin.
 the chain is not included: it is public and re-syncs. Keys do not.`)
 		return
@@ -356,8 +368,10 @@ the chain is not included: it is public and re-syncs. Keys do not.`)
 		backupList(args[1:])
 	case "restore":
 		backupRestore(args[1:])
+	case "verify":
+		backupVerify(args[1:])
 	default:
-		fmt.Println("unknown backup command:", args[0], "(save | list | restore)")
+		fmt.Println("unknown backup command:", args[0], "(save | list | restore | verify)")
 	}
 }
 

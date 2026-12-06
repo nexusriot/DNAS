@@ -1,0 +1,88 @@
+# golangci-lint v2 configuration. Run with `make lint` (CI runs the same thing).
+#
+# Deliberately conservative to start: the linters below pass on the tree as it
+# is, so the job can gate merges from day one without a flag-day cleanup. Widen
+# it a linter at a time, fixing the findings in the same change.
+#
+# The exclusions under "baseline" name code that existed when lint was turned on
+# (see the CI / testing entry in CHANGELOG.md). They are path-and-text specific
+# so that NEW instances of the same problem still fail; delete each one when the
+# code it names is fixed or removed.
+version: "2"
+
+run:
+  timeout: 10m
+  # The e2e suite only compiles with this tag; without it the package is empty
+  # and would never be linted.
+  build-tags:
+    - e2e
+
+linters:
+  default: none
+  enable:
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    # errcheck is off for now: it reports ~60 unchecked Close/Fprint/Unmarshal
+    # calls, mostly deferred closes and test output. Worth turning on once
+    # those are triaged; most should be `_ =` or `defer func(){...}` with intent.
+
+  settings:
+    staticcheck:
+      checks:
+        - all
+        # Style and quick-fix suggestions are opinions, not defects.
+        - -ST1*
+        - -QF*
+
+  exclusions:
+    generated: lax
+    rules:
+      # Determinism tests compare two independent calls on purpose
+      # (GenesisBlock().Hash != GenesisBlock().Hash), which SA4000 reads as a typo.
+      - path: _test\.go
+        linters: [staticcheck]
+        text: "SA4000:"
+
+      # ---- baseline: findings present when lint was introduced ----
+      # wallet: `b > 255` on a byte is always false — dead check, harmless.
+      - path: wallet/bech32\.go
+        linters: [staticcheck]
+        text: "SA4003: no value of type byte is greater than math.MaxUint8"
+      # Unused helpers kept from earlier refactors.
+      - path: api/ratelimit\.go
+        linters: [unused]
+        text: "func \\(\\*limiter\\)\\.allow is unused"
+      - path: core/addrlog\.go
+        linters: [unused]
+        text: "func \\(\\*addrLog\\)\\.(sync|rebuild) is unused"
+      - path: core/codec\.go
+        linters: [unused]
+        text: "func \\(\\*cbuf\\)\\.strs is unused"
+      - path: core/hexbytes\.go
+        linters: [unused]
+        text: "func (hexList|parseHexList) is unused"
+      - path: core/offload\.go
+        linters: [unused]
+        text: "func \\(\\*coldCache\\)\\.forgetFrom is unused"
+      - path: core/storecodec\.go
+        linters: [unused]
+        text: "func \\(\\*(sbuf|srdr)\\)\\.strs is unused"
+      - path: node/node\.go
+        linters: [unused]
+        text: "func \\(\\*Node\\)\\.broadcast is unused"
+      - path: node/wirebuf\.go
+        linters: [unused]
+        text: "var errEmptyWireMessage is unused"
+      # tui (linted from its own directory, so paths are relative to tui/).
+      - path: client\.go
+        linters: [unused]
+        text: "type (header|proofStep|proof) is unused"
+      - path: selfcustody\.go
+        linters: [unused]
+        text: "func localWallet\\.balance is unused"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

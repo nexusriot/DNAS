@@ -39,6 +39,24 @@ type PeerInfo struct {
 	// (nettime.go); exposing the samples is what lets an operator see that THIS
 	// machine is the one that is wrong, which the median deliberately hides.
 	TimeOffset int64 `json:"time_offset"`
+
+	// Per-peer traffic and health (protocol v3 pings carry a nonce, so RTT is
+	// only measured for v3 peers; it is 0 until the first pong).
+	BestHeight   uint64            `json:"best_height"`   // highest height this peer has PROVEN (validated headers / connected blocks)
+	ServesBlocks bool              `json:"serves_blocks"` // eligible for block ranges (not a light client)
+	BytesIn      uint64            `json:"bytes_in"`
+	BytesOut     uint64            `json:"bytes_out"`
+	MsgsIn       map[string]uint64 `json:"msgs_in"`
+	MsgsOut      map[string]uint64 `json:"msgs_out"`
+	PingMS       float64           `json:"ping_ms"`     // last round trip
+	MinPingMS    float64           `json:"min_ping_ms"` // best round trip seen
+	SendQueue    int               `json:"send_queue"`  // messages waiting for this peer's writer
+	UploadBytes  uint64            `json:"upload_bytes"`
+	FeeFilter    uint64            `json:"fee_filter,omitempty"` // the relay-fee floor it asked for
+	// Block-download scheduler view (blocksched.go): the peer's measured rate
+	// (0 until it has answered a ranged request) and the window it is asked for.
+	DownloadRate   float64 `json:"dl_blocks_per_sec"`
+	DownloadWindow uint64  `json:"dl_window"`
 }
 
 // Peers returns full information about every connected peer, sorted by address
@@ -46,10 +64,20 @@ type PeerInfo struct {
 func (n *Node) Peers() []PeerInfo {
 	// Outstanding block requests are tracked under syncMu; snapshot that first so
 	// the two locks are never held at once.
+	listed := n.peerList()
 	n.syncMu.Lock()
 	inflight := make(map[*peer]bool, len(n.inflight))
 	for p := range n.inflight {
 		inflight[p] = true
+	}
+	type dl struct {
+		rate   float64
+		window uint64
+	}
+	dls := make(map[*peer]dl)
+	for _, p := range listed {
+		r, w := n.downloadViewLocked(p)
+		dls[p] = dl{r, w}
 	}
 	n.syncMu.Unlock()
 
@@ -70,7 +98,24 @@ func (n *Node) Peers() []PeerInfo {
 			Inbound:    p.inbound,
 			Syncing:    inflight[p],
 			TimeOffset: p.timeOffset,
+
+			BestHeight:   p.best.Load(),
+			ServesBlocks: p.servesBlocks(),
+			BytesIn:      p.stats.bytesIn.Load(),
+			BytesOut:     p.stats.bytesOut.Load(),
+			SendQueue:    p.queueLen(),
+			FeeFilter:    p.feeFilter.Load(),
+
+			DownloadRate:   dls[p].rate,
+			DownloadWindow: dls[p].window,
 		}
+		p.stats.mu.Lock()
+		info.MsgsIn = copyCounts(p.stats.msgsIn)
+		info.MsgsOut = copyCounts(p.stats.msgsOut)
+		info.PingMS = float64(p.stats.rtt.Microseconds()) / 1000
+		info.MinPingMS = float64(p.stats.minRTT.Microseconds()) / 1000
+		p.stats.mu.Unlock()
+		info.UploadBytes, _ = p.upload.counters()
 		if !p.since.IsZero() {
 			info.Connected = time.Since(p.since).Round(time.Second).String()
 		}
@@ -131,6 +176,8 @@ func (n *Node) Unban(key string) error {
 	if key == "" {
 		return errors.New("no key given")
 	}
+	// A raw IPv6 address is accepted for the /64 it is banned under.
+	key = normalizeBanKey(key)
 	if !n.bans.clear(key) {
 		return fmt.Errorf("no ban score recorded for %q", key)
 	}
@@ -222,7 +269,7 @@ func (n *Node) DropPeer(match string) (int, error) {
 	n.peersMu.Lock()
 	var targets []*peer
 	for p := range n.peers {
-		if p.addr == match || p.id == match {
+		if p.addr == match || p.id == match || p.verified == match {
 			targets = append(targets, p)
 		}
 	}

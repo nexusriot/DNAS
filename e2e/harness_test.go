@@ -49,11 +49,21 @@ var (
 	buildOnce sync.Once
 	binary    string
 	buildErr  error
+	binDir    string // the temp dir dnasBin built into; empty with DNAS_BIN
 )
 
 // TestMain builds the binary once for the whole suite.
 func TestMain(m *testing.M) {
-	os.Exit(m.Run())
+	// Nodes and CLI runs here have no terminal to ask for a passphrase, and new
+	// key files are encrypted by default; the suite's throwaway keys opt out.
+	os.Setenv("DNAS_WALLET_PLAINTEXT", "1")
+	code := m.Run()
+	// os.Exit skips defers, so the built binary's dir is removed here — left
+	// behind, every run leaked a ~13 MB binary into the temp dir.
+	if binDir != "" {
+		_ = os.RemoveAll(binDir)
+	}
+	os.Exit(code)
 }
 
 // dnasBin returns the path to the dnas binary, building it on first use. A
@@ -75,6 +85,7 @@ func dnasBin(t *testing.T) string {
 			buildErr = err
 			return
 		}
+		binDir = out
 		binary = filepath.Join(out, "dnas")
 		cmd := exec.Command("go", "build", "-o", binary, "./cmd/dnas")
 		cmd.Dir = ".."
@@ -253,10 +264,39 @@ func (n *node) forgetPeers() {
 
 func (n *node) url(path string) string { return "http://" + n.apiAddr + path }
 
+// httpGet is http.Get that waits out the node's per-client rate limit. Every
+// harness request comes from 127.0.0.1, so a CLI command that just made a
+// burst of reads (fastsync, the light wallet) can leave the next harness call
+// with a 429 that says nothing about the feature under test. The CLI does the
+// same (see TestCLIHonoursTheAPIRateLimit); rate limiting itself is tested
+// through the CLI, never through these helpers.
+func httpGet(url string) (*http.Response, error) {
+	return httpRetry(func() (*http.Request, error) { return http.NewRequest(http.MethodGet, url, nil) })
+}
+
+func httpRetry(build func() (*http.Request, error)) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := build()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusTooManyRequests || attempt >= 20 {
+			return resp, err
+		}
+		wait := 250 * time.Millisecond
+		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 && s <= 5 {
+			wait = time.Duration(s) * time.Second
+		}
+		_ = resp.Body.Close()
+		time.Sleep(wait)
+	}
+}
+
 // getJSON fetches a JSON document, failing on any non-200.
 func (n *node) getJSON(path string, v any) {
 	n.t.Helper()
-	resp, err := http.Get(n.url(path))
+	resp, err := httpGet(n.url(path))
 	if err != nil {
 		n.t.Fatalf("GET %s: %v", path, err)
 	}
@@ -273,7 +313,7 @@ func (n *node) getJSON(path string, v any) {
 // get returns the raw status and body, for tests that assert on failure codes.
 func (n *node) get(path string) (int, string) {
 	n.t.Helper()
-	resp, err := http.Get(n.url(path))
+	resp, err := httpGet(n.url(path))
 	if err != nil {
 		n.t.Fatalf("GET %s: %v", path, err)
 	}
@@ -295,15 +335,17 @@ func (n *node) postWithToken(path string, body any, token string) (int, map[stri
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	req, err := http.NewRequest(http.MethodPost, n.url(path), bytes.NewReader(data))
-	if err != nil {
-		n.t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, n.url(path), bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		return req, nil
+	})
 	if err != nil {
 		n.t.Fatalf("POST %s: %v", path, err)
 	}

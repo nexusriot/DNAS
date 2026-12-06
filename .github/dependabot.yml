@@ -1,0 +1,37 @@
+# Dependabot keeps the SHA-pinned GitHub Actions, the Go modules and the GUI's
+# CI requirement current, as reviewable PRs rather than silent drift.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # One entry covering every module directory (each has its own go.mod; the
+  # go.work at the root is not something Dependabot reads). The internal
+  # github.com/nexusriot/DNAS/* modules resolve through the workspace and are
+  # never bumped from a registry.
+  - package-ecosystem: gomod
+    directories:
+      - /core
+      - /node
+      - /api
+      - /cmd
+      - /wallet
+      - /e2e
+      - /tui
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "github.com/nexusriot/DNAS/*"
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /gui
+    schedule:
+      interval: weekly

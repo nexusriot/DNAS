@@ -125,6 +125,16 @@ func (pb *peerbook) shouldDial(addr string) bool {
 	return true
 }
 
+// release frees addr's outbound slot when its dial loop ends (it gave up on
+// an unreachable address, or the node is stopping). Until this existed the
+// slot was freed only when the address turned out to be ourselves, so a dial
+// loop that ended for any other reason leaked its slot for good.
+func (pb *peerbook) release(addr string) {
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	delete(pb.dialing, addr)
+}
+
 // dialCount reports how many outbound dial loops are currently held, so the
 // address manager knows how many slots are still free to fill.
 func (pb *peerbook) dialCount() int {

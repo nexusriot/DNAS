@@ -99,6 +99,13 @@ func TestMetricsExposesNodeCounters(t *testing.T) {
 		"dnas_reorg_refused_deepest",
 		"dnas_store_bytes",
 		"dnas_store_bytes_saved",
+		"dnas_sync_block_requests",
+		"dnas_sync_steals",
+		"dnas_trie_cache_nodes",
+		"dnas_trie_rebuilds_total",
+		"dnas_sync_retired",
+		"dnas_sync_stalls",
+		"dnas_sync_orphans",
 	} {
 		if _, ok := vals[name]; !ok {
 			t.Errorf("metric %s is missing from /metrics", name)

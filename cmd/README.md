@@ -11,10 +11,16 @@ dnas node   [flags]              run a full node (default; -config for a JSON fi
                                  (-network mainnet|testnet|regtest picks the chain;
                                   -minrelayfee sets the base dynamic relay fee;
                                   -addrindex serves /address/{a}/history;
-                                  -faucet hands out coin on testnet/regtest;
-                                  -regtest mines on demand via POST /generate)
+                                  -faucet hands out coin on testnet/regtest, with
+                                  -faucetpow/-faucetbudget limits and -faucetlisten
+                                  for a public faucet page; -seeds for fallback seeds;
+                                  -regtest mines on demand via POST /generate;
+                                  -api defaults to 127.0.0.1:8080, -insecure allows a
+                                  public bind with no token, -api-allowed-hosts,
+                                  -tls-cert/-tls-key, -plaintext-wallet)
 dnas wallet new|address [-o F]   create / show a key file
 dnas wallet pubkey [-o F]        print a wallet's public key (for multisig/HTLC)
+dnas wallet hd [-n N]            mnemonic on stdin (blank = new) -> HD addresses; writes nothing
 dnas wallet mnemonic|restore|addresses   BIP39 backup + HD addresses
 dnas wallet new|mnemonic|restore -force  overwrite a key file holding a DIFFERENT key
 dnas wallet bech32 <addr>        convert an address between its two spellings
@@ -32,7 +38,7 @@ dnas fastsync [-api URL] [-db PATH] [-checkpoint H:HASH] [-height H] [-peers LIS
                                                                             bootstrap state from a verified snapshot; -db writes a store `dnas node -db PATH` opens
 dnas spv [-api URL] wallet label|note|export|import                          private labels, notes, and a key-free watch list
 dnas miner -api URL -address ADDR [-once] [-shares] [-longpoll=false]       external miner (template -> mine -> submit)
-dnas faucet [-api URL] [-address ADDR]                                      ask a testnet/regtest node for coin
+dnas faucet [-api URL] [-address ADDR]                                      ask a testnet/regtest node for coin (solves its proof of work)
 dnas sponsor request -key F -to ADDR -amount A -payer ADDR -o tx.json        have someone else pay the fee (sender's half)
 dnas sponsor pay -wallet F -in tx.json [-submit]                             counter-sign it as the fee payer
 dnas db info|verify|export|import [-db FILE] [-network NAME]                inspect, check and move a chain store
@@ -58,7 +64,7 @@ dnas tx export -address A [-o F] [-format csv|json]                        an ad
 dnas channel open|countersign|arm|fund|pay|accept|close|refund|status       unidirectional payment channels (off-chain payments)
 dnas wallet sign|verify                                                    prove control of an address, off-chain
 dnas wallet passphrase [-remove]                                           re-encrypt a key file under a new passphrase
-dnas backup save|list|restore                                              encrypt the files a re-sync cannot replace
+dnas backup save|list|restore|verify                                       encrypt the files a re-sync cannot replace
 dnas version                     print the build version (stamped via -ldflags)
 ```
 
@@ -105,7 +111,8 @@ inspection must not modify what it inspects, so a torn trailing record is
 it from a tool would destroy a block a live node had just appended);
 `export`/`import` do open the store, so the node must be stopped. `dnas vault` (`vault.go`) derives and
 spends time-delayed vaults, `dnas faucet` (`faucet.go`) asks a testnet or regtest
-node for coin, and `dnas sponsor` (`sponsor.go`) runs the two-party fee-sponsorship
+node — or a public `-faucetlisten` page — for coin, fetching and solving the
+faucet's proof-of-work challenge first when it asks for one; and `dnas sponsor` (`sponsor.go`) runs the two-party fee-sponsorship
 flow: `request` builds and sender-signs a transfer naming who pays, `pay`
 counter-signs it as that party and submits.
 
@@ -152,6 +159,30 @@ mnemonic is harmless, but writing a fresh key over the only copy of a funded one
 is a loss of funds with no undo. Key files are written atomically (temp file,
 fsync, rename) and always `0600`, and `-index`/`-account` must be below 2^31
 (SLIP-0010 hardened derivation reserves the top bit).
+
+**Key files are encrypted by default** (`keys.go`). Every command that creates
+a key file — `node`, `wallet new|mnemonic|restore`, the `spv wallet -key` family,
+`anchor`, `name`, `htlc`… — takes the passphrase from `DNAS_WALLET_PASSPHRASE`,
+else prompts on the terminal with echo off (twice for a new file), else refuses
+rather than writing a plaintext key. The opt-out is explicit:
+`DNAS_WALLET_PLAINTEXT=1`, `dnas node -plaintext-wallet` or `dnas wallet
+-plaintext`. Existing plaintext files keep opening without a passphrase, and a
+file encrypted under fewer than `wallet.KDFIterations` rounds still opens with a
+note to re-encrypt it (`dnas wallet passphrase`). Keys are wiped from memory
+when a command is done with them. Every file the CLI writes that holds keys or
+state (escrow, invoices, anchors, multisig and sponsor drafts, watch lists) goes
+through `wallet.WriteFileAtomic` at `0600`.
+
+`dnas wallet hd` (`main.go`) is the local HD helper the TUI and GUI call instead
+of `POST /wallet/hd`: it reads a mnemonic on stdin (a blank line mints one),
+prints it and the first `-n` addresses, and writes nothing — the phrase never
+travels over HTTP.
+
+`dnas backup verify -in F` (`backupverify.go`) rehearses a restore without
+writing anything: it decrypts the bundle, then opens every key file inside it
+(with `DNAS_WALLET_PASSPHRASE` for encrypted ones) and prints each one's address,
+exiting non-zero if any fails — so a backup is known to restore before it is
+needed.
 
 `dnas wallet sign|verify` and `dnas wallet passphrase` (`walletcmds.go`) prove
 control of an address without spending from it — domain-separated, so such a
@@ -201,7 +232,11 @@ The self-custodial wallet also mints and moves **native assets** (`wallet issue`
 `wallet -asset ID send`), keeps private **labels** on addresses and **notes** on
 transactions (`wallet label`, `wallet note`), and can `export` a **watch-only**
 file — addresses and labels, no key material of any kind — for another machine to
-`import` and track without being able to spend. `dnas htlc`
+`import` and track without being able to spend. With `-key` the export is
+**signed** (format v2: signer pubkey, address, signature over the contents) and
+carries a birth height so the importer need not rescan from genesis; `import`
+verifies the signature and names the signer, or warns that the file is unsigned
+(v1 files still import). `dnas htlc`
 (`new`, `address`, `claim`,
 `refund`) mints a preimage+hash and builds, signs, and submits HTLC spends —
 `claim` reveals the preimage, `refund` is valid only past the timeout height —
@@ -211,6 +246,8 @@ party holding the preimage take both sides. `dnas node -regtest` (now shorthand
 for `-network regtest`) mines on demand via `POST /generate`; each network has its
 own genesis and its own signatures, so a regtest node cannot peer with — or replay
 a signature onto — a devnet. A node now persists its peers,
-bans, and mempool beside the `-db` file and honors `DNAS_API_TOKEN`; the spend
+bans, and mempool beside the `-db` file and honors `DNAS_API_TOKEN` — which it
+**requires** before serving the API on a non-loopback address (`-insecure`
+overrides, with a warning); the spend
 tools send that token automatically when the env var is set. See the root README
 for the full flag list. Depends on all other modules.

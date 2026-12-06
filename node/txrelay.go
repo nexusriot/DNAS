@@ -38,44 +38,88 @@ import (
 
 // txRequestTimeout is how long a request for a transaction body stays
 // outstanding before another peer's announcement may be acted on instead.
-const txRequestTimeout = 30 * time.Second
+var txRequestTimeout = 30 * time.Second
 
 // maxTxInFlight bounds the in-flight table. It is a DoS bound, not a tuning
 // knob: without it, a peer announcing endless fabricated ids would grow the map
 // without limit for the cost of sending hashes.
 const maxTxInFlight = 8192
 
-// txRequests tracks which transaction bodies have been requested and when, so
-// one announcement is acted on rather than all of them.
+// maxTxAnnouncers bounds how many alternative announcers are remembered per
+// transaction. A handful is all that is needed to route around a withholder.
+const maxTxAnnouncers = 8
+
+// txRequest is one outstanding transaction download: who was asked, when, and
+// who else announced it and can be asked next.
+type txRequest struct {
+	at   time.Time
+	from *peer   // the peer the body was requested from (nil in unit tests)
+	alts []*peer // other announcers, in the order they announced
+}
+
+// txRequests tracks which transaction bodies have been requested and from
+// whom, so one announcement is acted on rather than all of them — and so a
+// peer that announces and then withholds does not stall the transaction for
+// good: every other announcer is remembered, and when the request times out
+// (or the asked peer answers notfound, or disconnects) the next one is asked.
 type txRequests struct {
 	mu  sync.Mutex
-	at  map[string]time.Time
+	m   map[string]*txRequest
 	ord []string // insertion order, for bounded eviction
 }
 
 func newTxRequests() *txRequests {
-	return &txRequests{at: make(map[string]time.Time)}
+	return &txRequests{m: make(map[string]*txRequest)}
 }
 
-// claim reports whether the caller should request h now, recording the request
-// if so. A hash already requested within txRequestTimeout belongs to someone
-// else's in-flight download.
-func (r *txRequests) claim(h string, now time.Time) bool {
+// claim is claimFrom with no peer attached.
+func (r *txRequests) claim(h string, now time.Time) bool { return r.claimFrom(h, nil, now) }
+
+// claimFrom reports whether the caller should request h from p now, recording
+// the request if so. A hash already requested within txRequestTimeout belongs
+// to someone else's in-flight download; p is then remembered as an alternative
+// announcer to fall back on.
+func (r *txRequests) claimFrom(h string, p *peer, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if at, ok := r.at[h]; ok && now.Sub(at) < txRequestTimeout {
+	req := r.m[h]
+	if req != nil && now.Sub(req.at) < txRequestTimeout {
+		if p != nil && p != req.from && !hasPeer(req.alts, p) && len(req.alts) < maxTxAnnouncers {
+			req.alts = append(req.alts, p)
+		}
 		return false
 	}
-	if _, ok := r.at[h]; !ok {
+	if req == nil {
 		if len(r.ord) >= maxTxInFlight {
 			oldest := r.ord[0]
 			r.ord = r.ord[1:]
-			delete(r.at, oldest)
+			delete(r.m, oldest)
 		}
 		r.ord = append(r.ord, h)
+		req = &txRequest{}
+		r.m[h] = req
 	}
-	r.at[h] = now
+	req.at, req.from = now, p
+	req.alts = removePeerFrom(req.alts, p)
 	return true
+}
+
+func hasPeer(ps []*peer, x *peer) bool {
+	for _, p := range ps {
+		if p == x {
+			return true
+		}
+	}
+	return false
+}
+
+func removePeerFrom(ps []*peer, x *peer) []*peer {
+	for i, p := range ps {
+		if p == x {
+			return append(ps[:i], ps[i+1:]...)
+		}
+	}
+	return ps
 }
 
 // done forgets a request, because the body arrived (or the transaction turned up
@@ -84,10 +128,14 @@ func (r *txRequests) claim(h string, now time.Time) bool {
 func (r *txRequests) done(h string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.at[h]; !ok {
+	r.dropLocked(h)
+}
+
+func (r *txRequests) dropLocked(h string) {
+	if _, ok := r.m[h]; !ok {
 		return
 	}
-	delete(r.at, h)
+	delete(r.m, h)
 	for i, v := range r.ord {
 		if v == h {
 			r.ord = append(r.ord[:i], r.ord[i+1:]...)
@@ -96,10 +144,90 @@ func (r *txRequests) done(h string) {
 	}
 }
 
+// advanceLocked moves h's request on to its next live announcer and returns
+// it, or drops the request when there is none. r.mu held.
+func (r *txRequests) advanceLocked(h string, req *txRequest, now time.Time, live func(*peer) bool) *peer {
+	for len(req.alts) > 0 {
+		next := req.alts[0]
+		req.alts = req.alts[1:]
+		if live == nil || live(next) {
+			req.from, req.at = next, now
+			return next
+		}
+	}
+	r.dropLocked(h)
+	return nil
+}
+
+// retry walks the requests that have timed out and moves each to its next
+// announcer, returning what to ask whom. A request with no announcer left is
+// dropped, so a later announcement can claim it afresh.
+func (r *txRequests) retry(now time.Time, live func(*peer) bool) map[*peer][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[*peer][]string{}
+	for _, h := range append([]string(nil), r.ord...) {
+		req := r.m[h]
+		if req == nil || now.Sub(req.at) < txRequestTimeout {
+			continue
+		}
+		if next := r.advanceLocked(h, req, now, live); next != nil {
+			out[next] = append(out[next], h)
+		}
+	}
+	return out
+}
+
+// notFound handles p saying it does not have h: if p was the one asked, the
+// request moves to the next announcer at once (returned), instead of waiting
+// out the timeout; otherwise p is just struck off the list.
+func (r *txRequests) notFound(h string, p *peer, now time.Time, live func(*peer) bool) *peer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	req := r.m[h]
+	if req == nil {
+		return nil
+	}
+	if req.from != p {
+		req.alts = removePeerFrom(req.alts, p)
+		return nil
+	}
+	return r.advanceLocked(h, req, now, live)
+}
+
+// forget strikes a disconnected peer from every request. One it was the asked
+// peer for is marked expired, so the next retry pass moves it on.
+func (r *txRequests) forget(p *peer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, req := range r.m {
+		req.alts = removePeerFrom(req.alts, p)
+		if req.from == p {
+			req.from = nil
+			req.at = time.Time{}
+		}
+	}
+}
+
 func (r *txRequests) len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.at)
+	return len(r.m)
+}
+
+// isLive reports whether p is still connected.
+func (n *Node) isLive(p *peer) bool {
+	n.peersMu.Lock()
+	defer n.peersMu.Unlock()
+	return n.peers[p]
+}
+
+// retryTxRequests asks the next announcer for every transaction whose request
+// timed out (called from the sync tick).
+func (n *Node) retryTxRequests() {
+	for p, hs := range n.txReq.retry(time.Now(), n.isLive) {
+		p.send(Message{Type: MsgGetTx, Hashes: hs})
+	}
 }
 
 // announceTx tells peers a transaction exists without sending it. Peers that do
@@ -119,7 +247,13 @@ func (n *Node) announceTx(tx core.Transaction, except *peer) {
 	}
 	n.peersMu.Unlock()
 
+	size := uint64(tx.Size())
 	for _, p := range targets {
+		// A peer that told us its fee floor (feefilter) would only refuse a
+		// transaction paying less, so it is not told about one.
+		if ff := p.feeFilter.Load(); ff > 0 && size > 0 && tx.Fee/size < ff {
+			continue
+		}
 		if p.supports(CapTxInv) {
 			p.send(inv)
 		} else {
@@ -146,7 +280,7 @@ func (n *Node) onTxInv(p *peer, hashes []string) {
 		if _, ok := n.mempool.Get(h); ok {
 			continue
 		}
-		if !n.txReq.claim(h, now) {
+		if !n.txReq.claimFrom(h, p, now) {
 			continue
 		}
 		want = append(want, h)
@@ -164,17 +298,37 @@ func (n *Node) onGetTx(p *peer, hashes []string) {
 		hashes = hashes[:maxTxInvBatch]
 	}
 	txs := make([]core.Transaction, 0, len(hashes))
+	var missing []string
 	for _, h := range hashes {
-		if tx, ok := n.mempool.Get(h); ok {
+		// A transaction still on its Dandelion++ stem is not served by id
+		// either: until it fluffs, saying we have it says it passed through us.
+		if tx, ok := n.mempool.Get(h); ok && !n.dand.inStem(h) {
 			txs = append(txs, tx)
 			if len(txs) >= maxMempoolBatch {
 				break
 			}
+		} else if looksLikeTxid(h) {
+			missing = append(missing, h)
 		}
 	}
-	if len(txs) > 0 {
+	if len(txs) > 0 && n.chargeUpload(p, txsBytes(txs)) {
 		p.send(Message{Type: MsgTxs, Txs: txs})
+	} else if len(txs) > 0 {
+		missing = append(missing, hashesOf(txs)...)
 	}
+	// A version-3 peer is told what we could not serve, so it moves on to the
+	// next announcer at once instead of waiting out its request timeout.
+	if len(missing) > 0 && p.atLeast(protoV3) {
+		p.send(Message{Type: MsgNotFound, Hashes: missing})
+	}
+}
+
+func hashesOf(txs []core.Transaction) []string {
+	out := make([]string, len(txs))
+	for i := range txs {
+		out[i] = txs[i].Hash()
+	}
+	return out
 }
 
 // looksLikeTxid screens an announced id before it is put in a request. A peer

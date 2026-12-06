@@ -12,8 +12,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nexusriot/DNAS/core"
@@ -49,6 +51,15 @@ type Server struct {
 	token   string
 	limiter *limiter // per-client request budget; nil disables the limit
 	streams streamGate
+
+	// Host names accepted beyond loopback names and IP literals (security.go).
+	allowedHosts map[string]bool
+	anyHost      bool
+
+	hubOnce  sync.Once
+	hub      *eventHub    // SSE ring with replay (events.go)
+	idem     *idemCache   // Idempotency-Key replay cache (idempotency.go)
+	invoices *invoiceBook // POST /invoice payment requests (invoice.go)
 }
 
 // New returns an API server bound to n, reading the optional bearer token from
@@ -59,7 +70,11 @@ func New(n *node.Node) *Server { return NewWithToken(n, os.Getenv("DNAS_API_TOKE
 // NewWithToken returns an API server that requires the given bearer token on
 // write endpoints (empty disables auth).
 func NewWithToken(n *node.Node, token string) *Server {
-	return &Server{node: n, token: token, limiter: newLimiter(DefaultAPIRate, DefaultAPIBurst)}
+	return &Server{
+		node: n, token: token, limiter: newLimiter(DefaultAPIRate, DefaultAPIBurst),
+		hub: newEventHub(eventRingSize), idem: newIdemCache(idemTTL, idemMaxEntries),
+		invoices: newInvoiceBook(),
+	}
 }
 
 // SetRateLimit replaces the API's per-client request budget. A rate of zero
@@ -87,10 +102,16 @@ func (s *Server) Handler() http.Handler {
 	for _, rt := range s.routes() {
 		mux.HandleFunc(rt.Pattern, rt.handler)
 	}
+	// The event ring starts with the first handler, so a client that reconnects
+	// with Last-Event-ID can be replayed what it missed even if nobody was
+	// listening at the time.
+	s.startHub()
 
 	// The limit wraps everything, including the read endpoints: the expensive
 	// requests here are reads (a paged /chain, a /snapshot, a /stateproof).
-	return s.RateLimit(mux)
+	// Host/Origin/content-type checks sit inside it, so a flood of refused
+	// cross-site requests still spends the sender's budget.
+	return s.RateLimit(s.protect(mux))
 }
 
 // guard wraps a mutating handler so it requires the configured bearer token.
@@ -147,7 +168,11 @@ func (s *Server) assets(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []core.AssetInfo{}
 	}
-	writeJSON(w, http.StatusOK, list)
+	lo, hi, ok := listPage(w, r, len(list))
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, list[lo:hi])
 }
 
 // asset returns one asset and its holders: /asset/{id}.
@@ -169,11 +194,18 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 	// The held total is reported alongside the issued supply because an asset's
 	// total is conserved: the two must be equal, and a client can check that
 	// rather than take the supply on trust.
+	// It is summed over EVERY holder, not the page, so the check still works.
 	var held uint64
 	for _, h := range holders {
 		held += h.Amount
 	}
-	writeJSON(w, http.StatusOK, AssetResponse{Asset: info, Holders: holders, Held: held})
+	lo, hi, ok := listPage(w, r, len(holders))
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, AssetResponse{
+		Asset: info, Holders: holders[lo:hi], Held: held, HoldersTotal: len(holders),
+	})
 }
 
 // explorer serves the self-contained web block explorer at the root path.
@@ -187,9 +219,17 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 }
 
 // Start blocks serving the API on addr.
-func (s *Server) Start(addr string) {
-	node.Infof("API listening", "url", "http://"+addr)
-	if err := s.HTTPServer(addr).ListenAndServe(); err != nil {
+func (s *Server) Start(addr string) { s.StartTLS(addr, "", "") }
+
+// StartTLS blocks serving the API on addr, over HTTPS when a certificate and key
+// are given.
+func (s *Server) StartTLS(addr, certFile, keyFile string) {
+	scheme := "http://"
+	if certFile != "" {
+		scheme = "https://"
+	}
+	node.Infof("API listening", "url", scheme+addr)
+	if err := s.ListenAndServe(addr, certFile, keyFile); err != nil {
 		log.Fatalf("api: %v", err)
 	}
 }
@@ -283,6 +323,7 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		Mining:         s.node.Mining(),
 		AddressIndex:   chain.AddressIndexed(),
 		Faucet:         s.node.FaucetEnabled(),
+		FaucetPoWBits:  faucetBits(s.node),
 		Webhooks:       s.node.WebhooksEnabled(),
 		BodyHeight:     chain.BodyHeight(),
 		FilterBase:     chain.FilterHeaderBase(),
@@ -296,6 +337,7 @@ func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 		TrieCache:      chain.TrieCacheSize(),
 		Upgrades:       core.ScheduledUpgrades(),
 		Verifier:       WasmBundleAvailable(),
+		APIAuth:        s.AuthEnabled(),
 	})
 }
 
@@ -442,8 +484,18 @@ func (s *Server) faucet(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBody(w, r, maxControlBody, &req); err != nil {
 		return // decodeBody already answered 400 or 413
 	}
-	tx, err := s.node.FaucetFor(req.Address, clientIP(r))
+	tx, err := s.node.FaucetRequest(node.FaucetClaim{
+		Address: req.Address, Requester: clientIP(r),
+		Challenge: req.Challenge, Nonce: req.Nonce,
+	})
 	if err != nil {
+		// A refusal that clears by itself (cooldown, budget) says when; it stays
+		// a 400 with the reason in the body, as it always was, so existing
+		// clients do not start retrying it in a loop.
+		var wait *node.FaucetWaitError
+		if errors.As(err, &wait) {
+			w.Header().Set("Retry-After", retryAfterSeconds(wait.Wait))
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -451,6 +503,19 @@ func (s *Server) faucet(w http.ResponseWriter, r *http.Request) {
 		Hash: tx.Hash(), To: tx.To, Amount: tx.Amount,
 		AmountFmt: core.FormatAmount(tx.Amount), Cooldown: s.node.FaucetCooldown().String(),
 	})
+}
+
+// faucetChallenge issues a proof-of-work challenge for POST /faucet (see the
+// node's faucetpow.go). Issuing one is stateless and costs the node nothing to
+// remember, so it is a read like any other.
+func (s *Server) faucetChallenge(w http.ResponseWriter, r *http.Request) {
+	if !s.node.FaucetEnabled() {
+		writeErr(w, http.StatusForbidden,
+			fmt.Sprintf("no faucet on this node (network %s)", core.NetworkName()))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.node.NewFaucetChallenge())
 }
 
 // clientIP is the requester identity the faucet rate-limits on. It is the peer
@@ -555,6 +620,11 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	gauge("dnas_outbound_groups", "Distinct network groups among CURRENT outbound peers.", as.LiveGroups)
 	gauge("dnas_outbound_dialed", "Outbound dial loops currently held.", as.OutboundDialed)
 	gauge("dnas_mining", "1 if mining is active, else 0.", mining)
+	flush := s.node.Chain().StateFlushStatus()
+	gauge("dnas_state_flush_failures", "Disk-state flushes that failed since start.", flush.Failures)
+	gauge("dnas_state_flush_consecutive_failures", "Disk-state flushes that failed in a row (0 = healthy).", flush.ConsecutiveFailures)
+	gauge("dnas_state_dirty_accounts", "Accounts held in the unflushed disk-state overlay.", flush.Dirty)
+	gauge("dnas_trie_cache_nodes", "Account-trie nodes the commitment cache retains.", s.node.Chain().TrieCacheSize())
 	shares := s.node.Shares()
 	gauge("dnas_shares_submitted", "Mining shares submitted to this node.", shares.Submitted)
 	gauge("dnas_shares_accepted", "Mining shares accepted by this node.", shares.Accepted)
@@ -577,6 +647,9 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	// The alert-worthy one: fork choice preferred a chain and the finality guard
 	// refused it. Non-zero means this node may have stopped converging.
 	counter("dnas_reorgs_refused_total", "Reorgs refused by the finality guards (too deep, or below a checkpoint).", reorgs.Refused)
+	// A commit that misses the cache rebuilds the state root from the whole
+	// ledger. One per block means the cache is too small for the live trie.
+	counter("dnas_trie_rebuilds_total", "Block commits that rebuilt the state root from the whole ledger.", s.node.Chain().TrieRebuilds())
 	// A node that has ever failed a self-audit is diverged until an operator
 	// says otherwise, so this is the one gauge worth alerting on unconditionally.
 	gauge("dnas_audit_failures_total", "Ledger self-audits that found a divergence (see /audit).", float64(s.node.AuditFailures()))
@@ -695,57 +768,42 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	counter("dnas_webhook_failed", "Webhook deliveries that failed.", wh.Failed)
 	counter("dnas_webhook_dropped", "Webhook events dropped because the queue was full.", wh.Dropped)
 	gauge("dnas_webhook_queued", "Webhook events waiting to be delivered.", wh.Queued)
-}
 
-// events streams live node events (new blocks, reorgs, mempool transactions) as
-// Server-Sent Events, so a browser (EventSource) or any HTTP client can react
-// instantly instead of polling. The connection stays open until the client
-// disconnects; a periodic comment keeps it alive through idle intermediaries.
-func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	release, ok := s.acquireStream(clientKey(r))
-	if !ok {
-		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusTooManyRequests, "too many open event streams")
-		return
-	}
-	defer release()
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	ch, unsub := s.node.Subscribe()
-	defer unsub()
-
-	fmt.Fprint(w, ": connected\n\n") // open the stream immediately
-	flusher.Flush()
-
-	heartbeat := time.NewTicker(25 * time.Second)
-	defer heartbeat.Stop()
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-heartbeat.C:
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
-		case e, ok := <-ch:
-			if !ok {
-				return
-			}
-			data, err := json.Marshal(e)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, data)
-			flusher.Flush()
+	// P2P traffic and peer-discipline totals (per-peer detail is on /peers).
+	p2p := s.node.P2PStats()
+	counter("dnas_p2p_bytes_in", "Bytes read from peers.", p2p.BytesIn)
+	counter("dnas_p2p_bytes_out", "Bytes written to peers.", p2p.BytesOut)
+	counter("dnas_p2p_queue_drops", "Peers dropped because their outbound queue filled.", p2p.QueueDrops)
+	counter("dnas_p2p_misbehave_drops", "Peers disconnected on reaching the ban threshold.", p2p.MisbehaveDrops)
+	counter("dnas_p2p_dup_sessions", "Sessions refused as duplicates of a connected identity.", p2p.DupSessions)
+	counter("dnas_p2p_upload_bytes", "Bytes served against peers' upload budgets.", p2p.UploadBytes)
+	counter("dnas_p2p_upload_denied", "Requests truncated or refused by the upload budget.", p2p.UploadDenied)
+	counter("dnas_p2p_rejects_received", "Reject messages received from peers.", p2p.RejectsReceived)
+	gauge("dnas_ban_entries", "Scored peer keys held in the ban table.", p2p.Bans.Entries)
+	gauge("dnas_banned_peers", "Peer keys currently over the ban threshold.", p2p.Bans.Banned)
+	counter("dnas_bans_issued", "Peer keys that crossed the ban threshold since start.", p2p.Bans.Issued)
+	counter("dnas_ban_evictions", "Ban-table entries dropped by its size cap.", p2p.Bans.Evicted)
+	msgs := func(name, help string, m map[string]uint64) {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(w, "%s{type=%q} %d\n", name, k, m[k])
 		}
 	}
+	// Block-download scheduler: how often a range had to be re-asked of a
+	// faster peer, or retired because someone else filled it first.
+	sy := s.node.SyncStats()
+	counter("dnas_sync_block_requests", "Ranged block requests sent.", sy.Requests)
+	counter("dnas_sync_steals", "Block ranges re-asked of a faster peer.", sy.Steals)
+	counter("dnas_sync_retired", "Block requests retired because their range was filled elsewhere.", sy.Retired)
+	counter("dnas_sync_stalls", "Peers dropped for not answering a block request.", sy.Stalls)
+	gauge("dnas_sync_orphans", "Downloaded blocks waiting for their parent.", uint64(sy.Buffered))
+	msgs("dnas_p2p_msgs_in", "P2P messages received, by type.", p2p.MsgsIn)
+	msgs("dnas_p2p_msgs_out", "P2P messages sent, by type.", p2p.MsgsOut)
 }
 
 // mine toggles the node's miner at runtime: POST {"on": true|false}.
@@ -888,7 +946,13 @@ func (s *Server) chain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	to := from + uint64(limit) - 1
-	blocks := s.node.Chain().BlocksRange(from, to, limit)
+	blocks, err := s.node.Chain().BlocksRangeErr(from, to, limit)
+	if err != nil && len(blocks) == 0 {
+		// Nothing servable at the start of the range: say why instead of
+		// handing back an empty page that reads as "no blocks there".
+		writeBodyErr(w, err)
+		return
+	}
 	if blocks == nil {
 		blocks = []core.Block{} // an empty page is [], never null
 	}
@@ -922,8 +986,28 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// mempool lists pending transactions, paged. The pool is a map, so it is sorted
+// here (by hash) to give pages a stable order to be taken in.
 func (s *Server) mempool(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.node.Mempool().All())
+	all := s.node.Mempool().All()
+	hashes := make([]string, len(all))
+	for i := range all {
+		hashes[i] = all[i].Hash()
+	}
+	idx := make([]int, len(all))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool { return hashes[idx[a]] < hashes[idx[b]] })
+	lo, hi, ok := listPage(w, r, len(all))
+	if !ok {
+		return
+	}
+	out := make([]core.Transaction, 0, hi-lo)
+	for _, i := range idx[lo:hi] {
+		out = append(out, all[i])
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // mempoolStats reports the shape of the pending queue: total size and the
@@ -1196,6 +1280,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			reasons = append(reasons, "a ledger self-audit has failed")
 		}
 	}
+	// A disk-state flush that keeps failing grows the in-memory overlay
+	// without bound and loses durability; it must not stay silent.
+	flush := s.node.Chain().StateFlushStatus()
+	if flush.ConsecutiveFailures > 0 {
+		reasons = append(reasons, fmt.Sprintf("disk-state flush failing (%d in a row): %s",
+			flush.ConsecutiveFailures, flush.LastError))
+	}
 	if tip.Index == 0 {
 		reasons = append(reasons, "chain is at genesis")
 	} else if age > staleTipAfter {
@@ -1209,7 +1300,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, HealthResponse{
 		OK: len(reasons) == 0, Network: core.NetworkName(), Height: tip.Index,
 		TipAge: age.Round(time.Second).String(), Peers: peers, BlocksBehind: behind,
-		Mempool: s.node.Mempool().Size(), Reasons: reasons,
+		Mempool: s.node.Mempool().Size(), StateFlush: flush, Reasons: reasons,
 	})
 }
 
@@ -1534,12 +1625,38 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 // proof returns a transaction-inclusion (SPV) proof: /proof/{txhash}.
 func (s *Server) proof(w http.ResponseWriter, r *http.Request) {
 	txHash := strings.TrimPrefix(r.URL.Path, "/proof/")
-	pr, ok := s.node.Chain().FindTxProof(txHash)
-	if !ok {
-		writeErr(w, http.StatusNotFound, "transaction not found")
+	pr, err := s.node.Chain().FindTxProofErr(txHash)
+	if err != nil {
+		writeBodyErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, pr)
+}
+
+// writeBodyErr maps the chain's body-read errors to HTTP: a pruned body is
+// 410 Gone (it existed, this node dropped it), a failed read of an offloaded
+// body is 503 (a storage fault, worth retrying elsewhere), and anything else
+// is 404. ErrPrunedBody is checked first because a pruned miss wraps both it
+// and ErrTxNotFound.
+func writeBodyErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, core.ErrPrunedBody):
+		writeErr(w, http.StatusGone, err.Error())
+	case errors.Is(err, core.ErrBodyUnavailable):
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeErr(w, http.StatusNotFound, err.Error())
+	}
+}
+
+// pending is GET /pending/{address}: the mempool's view of one address.
+func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
+	addr := strings.TrimPrefix(r.URL.Path, "/pending/")
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, "address required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.node.Mempool().PendingView(addr))
 }
 
 // cfilters returns the compact block filter for every block. A light client
@@ -1702,7 +1819,11 @@ func (s *Server) names(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = []core.NameRecord{}
 	}
-	writeJSON(w, http.StatusOK, out)
+	lo, hi, ok := listPage(w, r, len(out))
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, out[lo:hi])
 }
 
 // name resolves one name: GET /name/{name}.

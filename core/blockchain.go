@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"math/big"
 	"math/bits"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Account is the state tracked per address: a spendable coin balance, a nonce
@@ -26,6 +29,12 @@ type Account struct {
 	// byte-identical to before the name service existed.
 	Owner   string `json:"owner,omitempty"`
 	Expires uint64 `json:"expires,omitempty"`
+	// Supply and Fixed are set only on an ASSET SUPPLY RECORD — a state entry
+	// under the reserved asset prefix (see assetsupply.go), whose Owner is the
+	// asset's issuer. omitempty for the same reason as the name fields: an
+	// ordinary account's JSON and state leaf are unchanged by their existence.
+	Supply uint64 `json:"supply,omitempty"`
+	Fixed  bool   `json:"fixed,omitempty"`
 }
 
 // Blockchain is a thread-safe chain of blocks plus the account state derived by
@@ -87,6 +96,9 @@ type Blockchain struct {
 	// the accounts a block touched rather than a rebuild over the whole ledger.
 	// It is a bounded CACHE, never a source of truth — see statetrie.go.
 	nodes NodeStore
+	// trieRebuilds counts commits that missed nodes and rebuilt the root from
+	// the whole ledger (TrieRebuilds).
+	trieRebuilds atomic.Uint64
 	// history accumulates the hash of every block from UpgradeHistoryRoot's
 	// activation height onward, so a header can commit to the whole chain
 	// behind it and ancestry becomes provable in O(log n). See mmr.go.
@@ -100,6 +112,12 @@ type Blockchain struct {
 	coldTo      uint64
 	goneBelow   uint64
 	cold        *coldCache
+	// Disk-state flush outcomes (see maybeFlushState / StateFlushStatus).
+	flushOK               uint64
+	flushFailures         uint64
+	flushConsecutiveFails uint64
+	flushLastErr          string
+
 	// undoFloor is the highest height whose undo log has been discarded —
 	// by pruning, by offloading, or because the chain was seeded from a
 	// snapshot at that height. State cannot be rolled back to anything below it.
@@ -220,6 +238,11 @@ func (bc *Blockchain) Balance(addr string) uint64 { return bc.Account(addr).Bala
 func (bc *Blockchain) SpendableBalance(addr string) uint64 {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
+	return bc.spendableLocked(addr)
+}
+
+// spendableLocked is SpendableBalance for a caller already holding bc.mu.
+func (bc *Blockchain) spendableLocked(addr string) uint64 {
 	bal := bc.state.Get(addr).Balance
 	imm := immatureCoinbase(bc.blocks, uint64(len(bc.blocks)), addr)
 	if imm >= bal {
@@ -285,12 +308,24 @@ func (bc *Blockchain) HeadersFrom(from uint64, max int) []Header {
 }
 
 // BlocksRange returns the block bodies in [from, to] (inclusive), capped at max,
-// for ranged block download during sync.
+// for ranged block download during sync. It stops at the first body that
+// cannot be read back (see BlocksRangeErr), so a peer is never handed an empty
+// placeholder in place of a block this node failed to read.
 func (bc *Blockchain) BlocksRange(from, to uint64, max int) []Block {
+	out, _ := bc.BlocksRangeErr(from, to, max)
+	return out
+}
+
+// BlocksRangeErr is BlocksRange that also reports WHY a range came back short:
+// the blocks before the first unreadable body are returned together with an
+// error wrapping ErrBodyUnavailable. Pruned heights (no body by design) still
+// come back as header-only placeholders, as they always have; a caller that
+// must distinguish them checks IsPlaceholder.
+func (bc *Blockchain) BlocksRangeErr(from, to uint64, max int) ([]Block, error) {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	if from >= uint64(len(bc.blocks)) || to < from || max <= 0 {
-		return nil
+		return nil, nil
 	}
 	if to >= uint64(len(bc.blocks)) {
 		to = uint64(len(bc.blocks)) - 1
@@ -300,9 +335,13 @@ func (bc *Blockchain) BlocksRange(from, to uint64, max int) []Block {
 	}
 	out := make([]Block, 0, to-from+1)
 	for i := from; i <= to; i++ {
-		out = append(out, bc.bodyLocked(i))
+		b, err := bc.bodyLockedErr(i)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, b)
 	}
-	return out
+	return out, nil
 }
 
 // BlockAt returns the block body at the given height. On a node that offloads
@@ -331,17 +370,58 @@ type TxProof struct {
 }
 
 // FindTxProof locates a confirmed transaction by hash and builds its inclusion
-// proof. The bool is false if the transaction is not in the chain. The lookup is
-// a single index hit (see txindex.go), not a scan of every block body.
+// proof. The bool is false if the transaction is not in the chain — or if its
+// block's body cannot be produced (pruned, or unreadable); FindTxProofErr says
+// which. Found is never true without a proof. The lookup is a single index hit
+// (see txindex.go), not a scan of every block body.
 func (bc *Blockchain) FindTxProof(txHash string) (TxProof, bool) {
-	bc.mu.RLock()
-	defer bc.mu.RUnlock()
-	tx, loc, ok := bc.findTxLocked(txHash)
-	if !ok {
+	p, err := bc.FindTxProofErr(txHash)
+	if err != nil {
 		return TxProof{Found: false}, false
 	}
-	b := bc.bodyLocked(loc.Height)
-	proof, _ := MerkleProof(b.Transactions, loc.Index)
+	return p, true
+}
+
+// ErrTxNotFound is returned by FindTxProofErr for a transaction the chain has
+// never confirmed (or that a reorg has since disconnected).
+var ErrTxNotFound = errors.New("transaction not found in the chain")
+
+// FindTxProofErr is FindTxProof with the reason for a miss: ErrTxNotFound when
+// the chain does not hold the transaction, ErrPrunedBody when it does but the
+// block's body has been pruned, and ErrBodyUnavailable when the body should be
+// readable and is not. An API can then tell "never confirmed" apart from "this
+// node cannot prove it".
+//
+// Pruning removes a pruned block's transactions from the index, so a node with
+// a pruned prefix cannot tell "never confirmed" from "confirmed below my
+// bodies". Its miss wraps BOTH ErrTxNotFound and ErrPrunedBody, which is the
+// honest answer: not here, and this node could not have known.
+func (bc *Blockchain) FindTxProofErr(txHash string) (TxProof, error) {
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+	loc, ok := bc.txIndex[txHash]
+	if !ok || loc.Height >= uint64(len(bc.blocks)) {
+		if from := bc.bodyHeightLocked(); from > 1 {
+			return TxProof{}, fmt.Errorf("%w; %w (bodies below height %d are not held, it may be there)",
+				ErrTxNotFound, ErrPrunedBody, from)
+		}
+		return TxProof{}, ErrTxNotFound
+	}
+	b, err := bc.bodyLockedErr(loc.Height)
+	if err != nil {
+		return TxProof{}, err
+	}
+	if b.IsPlaceholder() {
+		return TxProof{}, fmt.Errorf("%w (height %d)", ErrPrunedBody, loc.Height)
+	}
+	if loc.Index >= len(b.Transactions) {
+		return TxProof{}, ErrTxNotFound
+	}
+	tx := b.Transactions[loc.Index]
+	proof, ok := MerkleProof(b.Transactions, loc.Index)
+	if !ok {
+		return TxProof{}, fmt.Errorf("%w (height %d): no merkle proof for index %d", ErrBodyUnavailable, loc.Height, loc.Index)
+	}
 	return TxProof{
 		Found:         true,
 		BlockIndex:    b.Index,
@@ -350,7 +430,7 @@ func (bc *Blockchain) FindTxProof(txHash string) (TxProof, bool) {
 		Confirmations: bc.blocks[len(bc.blocks)-1].Index - b.Index + 1,
 		Tx:            tx,
 		Proof:         proof,
-	}, true
+	}, nil
 }
 
 // AddBlock validates a block against the current tip and, if valid, appends it
@@ -442,7 +522,21 @@ func (bc *Blockchain) ReorgFrom(forkHeight uint64, suffix []Block) (bool, []Bloc
 	if forkHeight >= uint64(len(bc.blocks)) {
 		return false, nil, errors.New("fork height beyond tip")
 	}
-	return bc.reorgLocked(int(forkHeight), suffix)
+	// Skip the leading blocks we already hold at the same heights. A range
+	// requested at height h can be answered after compact-block relay has
+	// already carried our tip past h; without this the overlap was treated as
+	// a competing branch, and the node disconnected its own blocks only to
+	// reconnect identical copies — logging and recording a "reorg" each time
+	// and pushing those blocks' transactions back through the mempool.
+	fork := int(forkHeight)
+	for len(suffix) > 0 && fork+1 < len(bc.blocks) && bc.blocks[fork+1].Hash == suffix[0].Hash {
+		fork++
+		suffix = suffix[1:]
+	}
+	if len(suffix) == 0 {
+		return false, nil, nil // nothing we do not already have
+	}
+	return bc.reorgLocked(fork, suffix)
 }
 
 // ReorgRefusedError is returned when the finality guards refuse a reorg that
@@ -777,23 +871,96 @@ func ValidateHeaderChain(headers []Header, prevHash string, prevIndex uint64) er
 	return nil
 }
 
-// Save writes the chain to a JSON file.
+// ErrSaveRaced is returned by Save when a reorg replaced a block it had not
+// written yet. The export would mix two branches, so it is abandoned; retry.
+var ErrSaveRaced = errors.New("the chain reorganized while it was being saved; retry")
+
+// Save writes the chain to a JSON file (the import/export format Load reads).
+//
+// It refuses rather than export something Load cannot replay: a pruned height
+// (ErrPrunedBody) or an offloaded body that cannot be read back
+// (ErrBodyUnavailable) fails the save. It used to write the header-only
+// placeholder in either case, which produced a file that looked complete and
+// failed only on import.
+//
+// It streams. The block list is snapshotted under the read lock (a slice copy;
+// blocks are values), the lock is released, and each block is encoded and
+// written in turn — the lock is retaken briefly only to read an offloaded body
+// back, and then it is checked that the height still holds the same block.
+// The old implementation marshalled the whole chain into one buffer while
+// holding the read lock, which stalled every block connect behind the export
+// and needed the chain's full JSON size in memory. The file is fsynced before
+// the rename and the directory after it, so a crash leaves either the old
+// file or the complete new one.
 func (bc *Blockchain) Save(path string) error {
 	bc.mu.RLock()
-	defer bc.mu.RUnlock()
-	all := make([]Block, len(bc.blocks))
-	for i := range bc.blocks {
-		all[i] = bc.bodyLocked(uint64(i)) // an offloaded body is exported whole
-	}
-	data, err := json.MarshalIndent(all, "", "  ")
+	snap := append([]Block(nil), bc.blocks...)
+	bc.mu.RUnlock()
+
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	fail := func(err error) error {
+		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	w := bufio.NewWriterSize(f, 1<<20)
+	if _, err := w.WriteString("[\n  "); err != nil {
+		return fail(err)
+	}
+	for i := range snap {
+		b := snap[i]
+		if b.IsPlaceholder() {
+			bc.mu.RLock()
+			if i >= len(bc.blocks) || bc.blocks[i].Hash != b.Hash {
+				bc.mu.RUnlock()
+				return fail(ErrSaveRaced)
+			}
+			b, err = bc.bodyLockedErr(uint64(i))
+			bc.mu.RUnlock()
+			if err != nil {
+				return fail(fmt.Errorf("save: %w", err))
+			}
+			if b.IsPlaceholder() {
+				return fail(fmt.Errorf("save: %w (height %d): a pruned chain cannot be exported in a form Load can replay",
+					ErrPrunedBody, i))
+			}
+		}
+		data, err := json.MarshalIndent(b, "  ", "  ")
+		if err != nil {
+			return fail(err)
+		}
+		if i > 0 {
+			if _, err := w.WriteString(",\n  "); err != nil {
+				return fail(err)
+			}
+		}
+		if _, err := w.Write(data); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := w.WriteString("\n]"); err != nil {
+		return fail(err)
+	}
+	if err := w.Flush(); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = syncDir(filepath.Dir(path))
+	return nil
 }
 
 // Open returns a blockchain backed by an append-only block log at path,
@@ -1006,12 +1173,67 @@ func transferState(dst, src StateDB) {
 // the threshold. It is a no-op for the in-memory ledger. A flush error leaves
 // the overlay in place — the accounts are still right — and the next flush
 // retries. Failing the block would be a lie: the block is already in the log.
+//
+// "Retries" is not the same as "is fine": a flush that keeps failing (a full
+// disk, a permission change) grows the overlay — RAM — without bound while
+// every block still connects. So each outcome is recorded and exported through
+// StateFlushStatus, for a health check or a metric to alarm on.
 func (bc *Blockchain) maybeFlushState() {
 	ds, ok := bc.state.(*diskState)
 	if !ok || ds.dirtyCount() < diskFlushEvery {
 		return
 	}
-	_ = ds.Flush()
+	bc.noteStateFlush(ds.Flush())
+}
+
+// noteStateFlush records a disk-state flush outcome. bc.mu held for writing.
+func (bc *Blockchain) noteStateFlush(err error) {
+	if err == nil {
+		bc.flushOK++
+		bc.flushConsecutiveFails = 0
+		return
+	}
+	bc.flushFailures++
+	bc.flushConsecutiveFails++
+	bc.flushLastErr = err.Error()
+}
+
+// StateFlushStatus reports how the disk-backed account ledger's flushes are
+// going. Disk is false (and the rest zero) for the in-memory ledger.
+type StateFlushStatus struct {
+	Disk bool `json:"disk"`
+	// Dirty is how many accounts sit in the in-memory overlay, unflushed. It
+	// stays below the flush threshold while flushes succeed; a value climbing
+	// past it means they are failing.
+	Dirty int `json:"dirty"`
+	// Flushes and Failures count outcomes since open; ConsecutiveFailures is
+	// how many of the most recent attempts failed in a row (0 = healthy).
+	Flushes             uint64 `json:"flushes"`
+	Failures            uint64 `json:"failures"`
+	ConsecutiveFailures uint64 `json:"consecutive_failures"`
+	LastError           string `json:"last_error,omitempty"`
+}
+
+// Healthy reports whether the most recent flush attempt (if any) succeeded.
+func (s StateFlushStatus) Healthy() bool { return s.ConsecutiveFailures == 0 }
+
+// StateFlushStatus returns the disk-state flush counters, for health checks
+// and metrics.
+func (bc *Blockchain) StateFlushStatus() StateFlushStatus {
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+	ds, ok := bc.state.(*diskState)
+	if !ok {
+		return StateFlushStatus{}
+	}
+	return StateFlushStatus{
+		Disk:                true,
+		Dirty:               ds.dirtyCount(),
+		Flushes:             bc.flushOK,
+		Failures:            bc.flushFailures,
+		ConsecutiveFailures: bc.flushConsecutiveFails,
+		LastError:           bc.flushLastErr,
+	}
 }
 
 // openPrunedStore rebuilds a chain whose early bodies were pruned from disk,
@@ -1513,6 +1735,10 @@ func checkTxAtHeight(tx Transaction, height uint64) error {
 	if tx.IsAssetOp() && !IsUpgradeActive(UpgradeAssetOps, height) {
 		return errors.New("asset mint/burn operations are not active at this height")
 	}
+	// Height-activated rule (consensus upgrade): giving up minting (seal).
+	if tx.IsAssetOp() && tx.AssetOp.Op == AssetOpSeal && !IsUpgradeActive(UpgradeAssetSupply, height) {
+		return errors.New("sealing an asset's supply is not active at this height")
+	}
 	// Height-activated rule (consensus upgrade): script-authorized spends.
 	if tx.IsScript() && !IsUpgradeActive(UpgradeScript, height) {
 		return errors.New("script-authorized spends are not active at this height")
@@ -1689,10 +1915,10 @@ func applyTxTo(state StateDB, tx Transaction, height, reserve, payerReserve uint
 		return applyNameOp(state, tx, height, reserve, payerReserve, set)
 	}
 	if tx.IsIssue() {
-		return applyIssue(state, tx, reserve, payerReserve, set)
+		return applyIssue(state, tx, height, reserve, payerReserve, set)
 	}
 	if tx.IsAssetOp() {
-		return applyAssetOp(state, tx, reserve, payerReserve, set)
+		return applyAssetOp(state, tx, height, reserve, payerReserve, set)
 	}
 	if tx.IsAssetTransfer() {
 		return applyAssetTransfer(state, tx, reserve, payerReserve, set)
@@ -1742,7 +1968,7 @@ func applyTxTo(state StateDB, tx Transaction, height, reserve, payerReserve uint
 // applyIssue mints a new asset to the sender: it pays the coin fee (respecting
 // coinbase maturity via reserve) and is credited Supply units of a fresh asset
 // whose id is bound to (issuer, ticker, nonce).
-func applyIssue(state StateDB, tx Transaction, reserve, payerReserve uint64, set func(string, Account)) error {
+func applyIssue(state StateDB, tx Transaction, height, reserve, payerReserve uint64, set func(string, Account)) error {
 	if err := validTicker(tx.Issue.Ticker); err != nil {
 		return err
 	}
@@ -1771,8 +1997,15 @@ func applyIssue(state StateDB, tx Transaction, reserve, payerReserve uint64, set
 	}
 	sender.Balance -= fee
 	sender.Nonce++
-	sender = sender.withAssetDelta(IssuedAssetID(tx.From, tx.Nonce, tx.Issue), int64(tx.Issue.Supply))
+	id := IssuedAssetID(tx.From, tx.Nonce, tx.Issue)
+	sender = sender.withAssetDelta(id, int64(tx.Issue.Supply))
 	set(tx.From, sender)
+	if IsUpgradeActive(UpgradeAssetSupply, height) {
+		// From the upgrade on, the total is committed state (assetsupply.go).
+		// A non-fungible token is fixed from birth; a fungible asset is open
+		// until its issuer seals it.
+		set(assetSupplyKey(id), Account{Owner: tx.From, Supply: tx.Issue.Supply, Fixed: tx.Issue.IsNonFungible()})
+	}
 	return chargeSponsor(state, tx, payerReserve, set)
 }
 
@@ -1783,7 +2016,7 @@ func applyIssue(state StateDB, tx Transaction, reserve, payerReserve uint64, set
 // been produced by that issuer (see asset.go). Nothing is looked up, so this is
 // a pure function of the transaction and the sender's account, exactly like
 // every other rule here.
-func applyAssetOp(state StateDB, tx Transaction, reserve, payerReserve uint64, set func(string, Account)) error {
+func applyAssetOp(state StateDB, tx Transaction, height, reserve, payerReserve uint64, set func(string, Account)) error {
 	op := tx.AssetOp
 	if err := op.Validate(); err != nil {
 		return err
@@ -1806,9 +2039,25 @@ func applyAssetOp(state StateDB, tx Transaction, reserve, payerReserve uint64, s
 	}
 
 	held := sender.Assets[tx.AssetID]
+	// The committed total (assetsupply.go). Only an asset issued at or after
+	// UpgradeAssetSupply has one; an older asset keeps the holding-only rule.
+	var rec Account
+	tracked := false
+	if IsUpgradeActive(UpgradeAssetSupply, height) {
+		rec, tracked = state.Lookup(assetSupplyKey(tx.AssetID))
+	}
 	var delta int64
 	switch op.Op {
 	case AssetOpMint:
+		if tracked {
+			if rec.Fixed {
+				return fmt.Errorf("asset %s has a fixed supply: its issuer gave up minting", tx.AssetID)
+			}
+			if rec.Supply+op.Amount < rec.Supply || rec.Supply+op.Amount > MaxAssetSupply {
+				return fmt.Errorf("minting %d would take asset %s's TOTAL supply (%d) past the %d cap",
+					op.Amount, tx.AssetID, rec.Supply, MaxAssetSupply)
+			}
+		}
 		// The cap is on the issuer's HOLDING, not the asset's total supply: units
 		// the issuer transferred away are no longer counted, so this alone does
 		// not bound the total. What it and the matching check on every transfer
@@ -1826,14 +2075,39 @@ func applyAssetOp(state StateDB, tx Transaction, reserve, payerReserve uint64, s
 			return fmt.Errorf("cannot burn %d of asset %s: the issuer holds %d", op.Amount, tx.AssetID, held)
 		}
 		delta = -int64(op.Amount)
+	case AssetOpSeal:
+		// checkTxAtHeight refuses a seal below the activation height; this is
+		// the state half of the rule.
+		if !tracked {
+			return fmt.Errorf("asset %s has no committed supply record (issued before %s), so it cannot be sealed",
+				tx.AssetID, UpgradeAssetSupply)
+		}
+		if rec.Fixed {
+			return fmt.Errorf("asset %s is already fixed", tx.AssetID)
+		}
 	default:
 		return fmt.Errorf("unknown asset operation %q", op.Op)
 	}
 
 	sender.Balance -= fee
 	sender.Nonce++
-	sender = sender.withAssetDelta(tx.AssetID, delta)
+	if delta != 0 {
+		sender = sender.withAssetDelta(tx.AssetID, delta)
+	}
 	set(tx.From, sender)
+	if tracked {
+		switch op.Op {
+		case AssetOpMint:
+			rec.Supply += op.Amount
+		case AssetOpBurn:
+			// Cannot underflow: the total includes the issuer's holding, which
+			// covered the burn.
+			rec.Supply -= op.Amount
+		case AssetOpSeal:
+			rec.Fixed = true
+		}
+		set(assetSupplyKey(tx.AssetID), rec)
+	}
 	return chargeSponsor(state, tx, payerReserve, set)
 }
 

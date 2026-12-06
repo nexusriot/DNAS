@@ -76,7 +76,27 @@ var (
 	// stratumIdleTimeout is how long an authorized miner may go without sending
 	// anything. Vardiff aims for a share every few seconds, so this is generous.
 	stratumIdleTimeout = 10 * time.Minute
+	// stratumRefreshInterval is the periodic job refresh. It also re-checks the
+	// tip, because the event bus drops events for a slow subscriber and a tip
+	// change it dropped would otherwise leave every miner on a dead job until the
+	// next block (see jobLoop).
+	stratumRefreshInterval = 30 * time.Second
+
+	// Submit rate limit, per session: a sustained rate and a burst (token
+	// bucket). Vardiff aims for a share every few seconds, so a miner that needs
+	// more than this is mis-tuned or hostile; every submit costs a hash and a
+	// ledger write. A session whose submits keep being refused past
+	// stratumSubmitStrikes is disconnected — that is no longer a burst.
+	stratumSubmitRate    = 5.0
+	stratumSubmitBurst   = 20.0
+	stratumSubmitStrikes = 50
 )
+
+// stratumMaxAuthAttempts bounds failed mining.authorize calls per session (a
+// typo deserves a retry; a dictionary of addresses does not). A session gets
+// exactly one SUCCESSFUL authorize: re-authorizing mid-session would move
+// credit for work already in flight to a different address.
+const stratumMaxAuthAttempts = 3
 
 // stratumRequest is one line from a miner.
 type stratumRequest struct {
@@ -113,7 +133,11 @@ type stratumConn struct {
 	enc        *json.Encoder
 	mu         sync.Mutex // serializes writes
 	extranonce string
-	subscribed bool
+	// Read-loop-only state (serve's goroutine), so it needs no lock.
+	subscribed   bool
+	authFails    int
+	submits      *rateLimiter
+	submitStrike int
 
 	stateMu sync.Mutex
 	address string // the DNAS address this worker is credited to
@@ -131,6 +155,16 @@ type StratumServer struct {
 
 	mu    sync.Mutex
 	conns map[*stratumConn]bool
+
+	// The shared job template. Building one selects from the mempool and
+	// computes a state root, so it is done ONCE per tip change (and once per
+	// periodic refresh) and every session derives its job from it by splicing in
+	// its own extranonce, rather than each of up to maxStratumConns sessions
+	// rebuilding the same block.
+	tmplMu  sync.Mutex
+	tmpl    core.Block
+	tmplTip string // tip hash tmpl was built on ("" = none yet)
+	builds  int    // templates built, for tests and debugging; tmplMu held
 
 	quit chan struct{}
 	wg   sync.WaitGroup
@@ -208,6 +242,7 @@ func (s *StratumServer) accept() {
 			extranonce: randomExtranonce(),
 			vd:         newVardiff(s.node.ShareFactor()),
 			jobs:       map[string]*stratumJob{},
+			submits:    newRateLimiter(stratumSubmitRate, stratumSubmitBurst),
 		}
 		s.mu.Lock()
 		s.conns[c] = true
@@ -228,7 +263,7 @@ func (s *StratumServer) jobLoop() {
 	events, unsub := s.node.Subscribe()
 	defer unsub()
 	last := s.node.chain.Tip().Hash
-	tick := time.NewTicker(30 * time.Second)
+	tick := time.NewTicker(stratumRefreshInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -245,11 +280,62 @@ func (s *StratumServer) jobLoop() {
 				s.pushJobs(true)
 			}
 		case <-tick.C:
-			// A periodic refresh picks up transactions that arrived without the tip
-			// moving, so a miner is not stuck on a job that pays no fees.
-			s.pushJobs(false)
+			last = s.refresh(last)
 		}
 	}
+}
+
+// refresh is the periodic tick. It checks the tip FIRST: the event bus drops
+// events for a subscriber that falls behind, so a tip change can arrive here
+// unannounced, and must then go out as a clean job (old work can no longer
+// become a block) rather than as a routine refresh. Either way the shared
+// template is rebuilt, which picks up transactions that arrived without the tip
+// moving so a miner is not stuck on a job that pays no fees. It returns the tip
+// it pushed for.
+func (s *StratumServer) refresh(last string) string {
+	tip := s.node.chain.Tip().Hash
+	if tip != last {
+		s.pushJobs(true)
+		return tip
+	}
+	s.invalidateTemplate()
+	s.pushJobs(false)
+	return tip
+}
+
+// invalidateTemplate forces the next job to come from a fresh template.
+func (s *StratumServer) invalidateTemplate() {
+	s.tmplMu.Lock()
+	s.tmplTip = ""
+	s.tmplMu.Unlock()
+}
+
+// template returns the shared candidate for the current tip, building it only
+// when the tip has moved (or a refresh invalidated it). Concurrent callers wait
+// on the lock rather than each building their own copy.
+func (s *StratumServer) template() (core.Block, error) {
+	s.tmplMu.Lock()
+	defer s.tmplMu.Unlock()
+	tip := s.node.chain.Tip().Hash
+	if s.tmplTip != "" && s.tmplTip == tip {
+		return s.tmpl, nil
+	}
+	b, err := s.node.BuildTemplate(s.node.wallet.Address())
+	if err != nil {
+		return core.Block{}, err
+	}
+	s.builds++
+	// Keyed by the parent the block was actually built on, not the tip read
+	// above, in case the tip moved during the build.
+	s.tmpl, s.tmplTip = b, b.PrevHash
+	return b, nil
+}
+
+// templateBuilds reports how many templates have been built (tests).
+func (s *StratumServer) templateBuilds() int {
+	s.tmplMu.Lock()
+	defer s.tmplMu.Unlock()
+	return s.builds
 }
 
 func (s *StratumServer) pushJobs(clean bool) {
@@ -370,10 +456,27 @@ func (c *stratumConn) handle(req stratumRequest) bool {
 		return true
 
 	case "mining.authorize":
+		// Stratum's order is subscribe, then authorize: the subscription is what
+		// hands the session its extranonce, and a job is meaningless without it.
+		if !c.subscribed {
+			c.fail(req.ID, 25, "not subscribed: call mining.subscribe first")
+			return true
+		}
+		// One successful authorize per session. Re-authorizing would move credit
+		// for shares already in flight to a different address, and a session
+		// juggling identities is not one miner.
+		if c.authorized() {
+			c.fail(req.ID, 24, "already authorized")
+			return true
+		}
 		user, _ := stratumString(req.Params, 0)
 		addr, worker := splitWorker(user)
 		if err := wallet.ValidateAddress(addr); err != nil {
 			c.fail(req.ID, 24, "unauthorized: "+err.Error())
+			if c.authFails++; c.authFails >= stratumMaxAuthAttempts {
+				Warnf("stratum session dropped", "ip", remoteIP(c.conn), "reason", "too many failed authorizations")
+				return false
+			}
 			return true
 		}
 		c.stateMu.Lock()
@@ -399,6 +502,20 @@ func (c *stratumConn) handle(req stratumRequest) bool {
 }
 
 func (c *stratumConn) onSubmit(req stratumRequest) bool {
+	if !c.subscribed {
+		c.fail(req.ID, 25, "not subscribed: call mining.subscribe first")
+		return true
+	}
+	// Rate-limit before any work is done on the share: a submit costs a hash and
+	// a ledger write, and the limit exists to cap exactly that.
+	if !c.submits.allow(time.Now()) {
+		c.fail(req.ID, 26, "rate limited: too many submissions")
+		if c.submitStrike++; c.submitStrike >= stratumSubmitStrikes {
+			Warnf("stratum session dropped", "ip", remoteIP(c.conn), "reason", "submit flood")
+			return false
+		}
+		return true
+	}
 	if !c.authorized() {
 		c.fail(req.ID, 24, "unauthorized: authorize before submitting")
 		return true
@@ -460,7 +577,8 @@ func (c *stratumConn) sendDifficulty() {
 	c.notify("mining.set_difficulty", []any{f})
 }
 
-// sendJob builds this connection's next candidate and pushes it. clean tells the
+// sendJob derives this connection's next candidate from the shared template
+// (splicing in its extranonce) and pushes it. clean tells the
 // miner to abandon earlier jobs, which is true whenever the tip moved: work on an
 // old tip can no longer become a block.
 func (c *stratumConn) sendJob(clean bool) {
@@ -468,11 +586,12 @@ func (c *stratumConn) sendJob(clean bool) {
 	factor := c.vd.factor
 	c.stateMu.Unlock()
 
-	b, err := c.srv.node.stratumTemplate(c.extranonce)
+	base, err := c.srv.template()
 	if err != nil {
 		Debugf("stratum job unavailable", "err", err)
 		return
 	}
+	b := withExtranonce(base, c.extranonce)
 	job := &stratumJob{
 		id:        strconv.FormatUint(b.Index, 10) + "-" + b.MerkleRoot[:8] + "-" + randomExtranonce(),
 		block:     b,
@@ -505,11 +624,19 @@ func (n *Node) stratumTemplate(extranonce string) (core.Block, error) {
 	if err != nil {
 		return core.Block{}, err
 	}
-	b.Transactions = append([]core.Transaction(nil), b.Transactions...)
+	return withExtranonce(b, extranonce), nil
+}
+
+// withExtranonce derives one session's job from the shared template. The
+// transaction slice is copied before the coinbase is touched, so the shared
+// template every other session derives from is left as it was.
+func withExtranonce(base core.Block, extranonce string) core.Block {
+	b := base
+	b.Transactions = append([]core.Transaction(nil), base.Transactions...)
 	b.Transactions[0].Memo = "xn" + extranonce
 	b.MerkleRoot = core.MerkleRoot(b.Transactions)
 	b.Hash = ""
-	return b, nil
+	return b
 }
 
 // submitShareAt is SubmitShare against a per-connection share target, crediting

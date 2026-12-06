@@ -148,9 +148,15 @@ class Api:
 
     def hd_wallet(self, mnemonic="", count=5):
         """Generate (blank mnemonic) or restore a BIP39 HD wallet; return the
-        mnemonic and its first `count` derived addresses."""
-        r = self._post("/wallet/hd", {"mnemonic": mnemonic, "count": count})
-        return r.get("mnemonic", ""), r.get("addresses", [])
+        mnemonic and its first `count` derived addresses.
+
+        Derivation is LOCAL. This used to POST the phrase to the node's
+        /wallet/hd — every key it derives, over plain HTTP, to a server that
+        need not be yours. Now the phrase goes to the dnas binary on stdin
+        (never argv, which `ps` shows), the binary derives with the one
+        SLIP-0010 implementation, and nothing reaches the network.
+        """
+        return derive_hd(self.dnas_bin, mnemonic, count)
 
     def verify(self, txh: str) -> str:
         """Light-client check, DELEGATED to the dnas binary.
@@ -282,6 +288,30 @@ class LocalWallet:
         if code != 0 or not line.startswith("submitted"):
             raise RuntimeError(line or last_line(err) or "send failed")
         return line
+
+
+def derive_hd(dnas_bin, mnemonic="", count=5):
+    """Run `dnas wallet hd -n COUNT` with the mnemonic on stdin (blank mints a
+    fresh one) and parse its "mnemonic: ..." and "[i] address" lines."""
+    out = subprocess.run([dnas_bin, "wallet", "hd", "-n", str(int(count))],
+                         input=(mnemonic or "").strip() + "\n",
+                         capture_output=True, text=True, timeout=30)
+    if out.returncode != 0:
+        msg = last_line(out.stderr or "")
+        # log.Fatal prefixes the time; the reason is what follows it.
+        if len(msg) > 9 and msg[2] == ":" and msg[5] == ":" and msg[8] == " ":
+            msg = msg[9:]
+        raise RuntimeError(msg or "dnas wallet hd failed")
+    phrase, addrs = "", []
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("mnemonic: "):
+            phrase = line[len("mnemonic: "):]
+        elif line.startswith("[") and "] " in line:
+            addrs.append(line.split("] ", 1)[1].strip())
+    if not phrase or not addrs:
+        raise RuntimeError("unexpected output from dnas wallet hd")
+    return phrase, addrs
 
 
 def last_line(text: str) -> str:
@@ -674,7 +704,11 @@ class Main(QWidget):
         logf = open(os.path.join(d, "node.log"), "w")
         try:
             self.node_proc = subprocess.Popen(
-                [self.dnas_bin, "node", "-api", ":18080", "-listen", ":18060",
+                # Loopback API (a public one is refused without a token), and a
+                # throwaway key in a temp dir: there is no terminal to ask for
+                # a passphrase, so plaintext is opted into explicitly.
+                [self.dnas_bin, "node", "-api", "127.0.0.1:18080", "-listen", ":18060",
+                 "-plaintext-wallet",
                  "-db", os.path.join(d, "chain.db"), "-wallet", os.path.join(d, "wallet.json")],
                 stdout=logf, stderr=logf, stdin=subprocess.DEVNULL)
         except FileNotFoundError:

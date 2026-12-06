@@ -36,7 +36,18 @@ type orphanPool struct {
 	bytes    int                     // running total of buffered sizes
 	max      int
 	maxBytes int
+	// Per-source accounting: no one peer may hold more than maxPerSource of
+	// the pool, so a peer cannot push everyone else's out-of-order windows out
+	// with blocks of its own.
+	srcOf        map[string]string // block hash -> source peer id ("" = unattributed)
+	perSrc       map[string]int
+	maxPerSource int
 }
+
+// maxOrphansPerPeer is the per-source cap. One full range batch: a peer that
+// answered a whole window ahead of the window before it must be able to park
+// all of it, and no honest peer needs more than that at once.
+const maxOrphansPerPeer = maxBlocksBatch
 
 func newOrphanPool(max, maxBytes int) *orphanPool {
 	if max <= 0 {
@@ -46,11 +57,14 @@ func newOrphanPool(max, maxBytes int) *orphanPool {
 		maxBytes = orphanPoolBytes
 	}
 	return &orphanPool{
-		byPrev:   map[string][]core.Block{},
-		have:     map[string]struct{}{},
-		sizes:    map[string]int{},
-		max:      max,
-		maxBytes: maxBytes,
+		byPrev:       map[string][]core.Block{},
+		have:         map[string]struct{}{},
+		sizes:        map[string]int{},
+		max:          max,
+		maxBytes:     maxBytes,
+		srcOf:        map[string]string{},
+		perSrc:       map[string]int{},
+		maxPerSource: maxOrphansPerPeer,
 	}
 }
 
@@ -64,12 +78,19 @@ func blockBytes(b core.Block) int {
 	return n
 }
 
-// add buffers a block to wait for its parent, and reports whether it was newly
-// stored. The caller is responsible for having checked core.Block.SelfValid.
-func (p *orphanPool) add(b core.Block) bool {
+// add buffers a block with no attributed source.
+func (p *orphanPool) add(b core.Block) bool { return p.addFrom(b, "") }
+
+// addFrom buffers a block to wait for its parent, and reports whether it was
+// newly stored. src is the peer it came from, for the per-peer cap. The caller
+// is responsible for having checked the block (see Node.bufferOrphan).
+func (p *orphanPool) addFrom(b core.Block, src string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, dup := p.have[b.Hash]; dup {
+		return false
+	}
+	if src != "" && p.perSrc[src] >= p.maxPerSource {
 		return false
 	}
 	size := blockBytes(b)
@@ -86,7 +107,35 @@ func (p *orphanPool) add(b core.Block) bool {
 	p.sizes[b.Hash] = size
 	p.bytes += size
 	p.order = append(p.order, b.Hash)
+	p.srcOf[b.Hash] = src
+	if src != "" {
+		p.perSrc[src]++
+	}
 	return true
+}
+
+// dropSource forgets the attribution of a disconnected peer's blocks. They
+// stay buffered (they are valid against a header we checked, and may yet
+// connect), but no longer count against a peer that is gone.
+func (p *orphanPool) dropSource(src string) {
+	if src == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for h, s := range p.srcOf {
+		if s == src {
+			p.srcOf[h] = ""
+		}
+	}
+	delete(p.perSrc, src)
+}
+
+// fromSource reports how many buffered blocks are attributed to src.
+func (p *orphanPool) fromSource(src string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.perSrc[src]
 }
 
 // Bytes is the total size of the buffered blocks, for reporting.
@@ -122,6 +171,12 @@ func (p *orphanPool) releaseLocked(hash string) {
 		p.bytes = 0
 	}
 	delete(p.sizes, hash)
+	if src := p.srcOf[hash]; src != "" {
+		if p.perSrc[src]--; p.perSrc[src] <= 0 {
+			delete(p.perSrc, src)
+		}
+	}
+	delete(p.srcOf, hash)
 }
 
 // takeChildren removes and returns the blocks waiting for the given parent hash.
@@ -155,4 +210,12 @@ func (p *orphanPool) len() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.have)
+}
+
+// holds reports whether a block with this hash is buffered.
+func (p *orphanPool) holds(hash string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.have[hash]
+	return ok
 }

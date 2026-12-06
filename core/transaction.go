@@ -227,13 +227,16 @@ func CheckTxSanity(tx Transaction) error {
 	// a NUL byte, which no wallet in this repo can produce and which the
 	// recipient checksum rejects. A rule that cannot change any existing
 	// block's validity does not need a flag day.
+	//
+	// It covers every reserved key — name records and asset supply records
+	// alike (isReservedKey) — for the same reason and on the same argument.
 	for _, addr := range []string{tx.From, tx.To, tx.FeePayer} {
-		if isNameKey(addr) {
+		if isReservedKey(addr) {
 			return errors.New("an address may not occupy a name record's state key")
 		}
 	}
 	for _, o := range tx.Outputs {
-		if isNameKey(o.To) {
+		if isReservedKey(o.To) {
 			return errors.New("an address may not occupy a name record's state key")
 		}
 	}

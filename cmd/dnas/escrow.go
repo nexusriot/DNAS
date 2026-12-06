@@ -135,7 +135,7 @@ func writeEscrow(path string, e escrowFile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return wallet.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // readEscrow loads an escrow and switches to the network it was created on, for

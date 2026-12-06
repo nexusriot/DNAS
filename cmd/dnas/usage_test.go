@@ -21,7 +21,7 @@ import (
 //
 //	apiRate := fs.Int("apirate", ..., "...")
 //	_ = fs.String("config", "", "...")
-var flagDecl = regexp.MustCompile(`fs\.(?:String|Int|Int64|Uint64|Bool|Float64|Duration)\("([a-z0-9]+)"`)
+var flagDecl = regexp.MustCompile(`fs\.(?:String|Int|Int64|Uint64|Bool|Float64|Duration)\("([a-z0-9-]+)"`)
 
 // runNodeFlags returns every flag name runNode registers, read from main.go.
 func runNodeFlags(t *testing.T) []string {

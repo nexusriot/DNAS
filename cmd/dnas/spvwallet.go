@@ -442,23 +442,55 @@ func runSPVWallet(base string, args []string) {
 	case "export":
 		// A watch-only file: addresses and labels, no key material of any kind.
 		if len(rest) < 2 {
-			fmt.Println("usage: dnas spv wallet export <file.json>   (watch-only: addresses + labels, no keys)")
+			fmt.Println("usage: dnas spv wallet [-key K] export <file.json>   (watch-only: addresses + labels + birth height, no keys; -key signs it)")
 			return
 		}
-		if err := sw.writeWatchOnly(rest[1]); err != nil {
+		var signer *wallet.Wallet
+		if *keyFile != "" {
+			w, err := loadWallet(*keyFile)
+			if err != nil {
+				fmt.Println("export error: open signing key:", err)
+				return
+			}
+			defer w.Wipe()
+			signer = w
+		}
+		if err := sw.writeWatchOnly(rest[1], signer); err != nil {
 			fmt.Println("export error:", err)
 			return
 		}
-		fmt.Printf("exported %d watched address(es) to %s (no keys; it cannot spend)\n", len(sw.Addresses), rest[1])
+		signed := "unsigned"
+		if signer != nil {
+			signed = "signed by " + signer.Address()
+		}
+		fmt.Printf("exported %d watched address(es) to %s (%s; no keys, it cannot spend)\n", len(sw.Addresses), rest[1], signed)
 	case "import":
 		if len(rest) < 2 {
 			fmt.Println("usage: dnas spv wallet import <file.json>")
 			return
 		}
-		added, err := sw.readWatchOnly(rest[1])
+		exp, err := readWatchOnlyFile(rest[1])
 		if err != nil {
 			fmt.Println("import error:", err)
 			return
+		}
+		signer, err := exp.verify()
+		if err != nil {
+			fmt.Println("import error:", err)
+			return
+		}
+		if signer != "" {
+			fmt.Printf("signature OK: exported by the holder of %s\n", signer)
+		} else {
+			fmt.Println("note: this export is unsigned; check the addresses came from who you think")
+		}
+		added, err := sw.importWatchOnly(exp)
+		if err != nil {
+			fmt.Println("import error:", err)
+			return
+		}
+		if exp.BirthHeight > 0 {
+			fmt.Printf("birth height %d: nothing below it can concern these addresses\n", exp.BirthHeight)
 		}
 		if err := sw.update(base); err != nil {
 			fmt.Println("sync error:", err)
@@ -484,7 +516,7 @@ func runSPVWallet(base string, args []string) {
 			fmt.Println("usage: dnas spv -api URL wallet -key FILE new")
 			return
 		}
-		w, created, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+		w, created, err := openKeyFile(*keyFile)
 		if err != nil {
 			fmt.Println("key error:", err)
 			return
@@ -699,7 +731,7 @@ func resolveFee(base string, args []string) (uint64, error) {
 // header), the transaction is signed locally, and only the signed transaction is
 // sent to the node.
 func (sw *SPVWallet) send(base, keyFile, assetID string, args []string, opts sendOptions, save func()) {
-	w, _, err := wallet.LoadOrCreateEncrypted(keyFile, walletPassphrase())
+	w, _, err := openKeyFile(keyFile)
 	if err != nil {
 		fmt.Println("key error:", err)
 		return
@@ -825,7 +857,7 @@ func parseOutputs(args []string) ([]core.Output, uint64, error) {
 // sendMany pays several addresses in one transaction, signed locally with the
 // wallet's key file. A trailing "-fee AMOUNT" overrides the estimated fee.
 func (sw *SPVWallet) sendMany(base, keyFile string, args []string, opts sendOptions, save func()) {
-	w, _, err := wallet.LoadOrCreateEncrypted(keyFile, walletPassphrase())
+	w, _, err := openKeyFile(keyFile)
 	if err != nil {
 		fmt.Println("key error:", err)
 		return
@@ -889,7 +921,7 @@ func (sw *SPVWallet) sendMany(base, keyFile string, args []string, opts sendOpti
 // and the commitment is bound into the asset id, so neither can be changed
 // afterwards (see core/asset.go).
 func (sw *SPVWallet) issue(base, keyFile string, args []string, save func()) {
-	w, _, err := wallet.LoadOrCreateEncrypted(keyFile, walletPassphrase())
+	w, _, err := openKeyFile(keyFile)
 	if err != nil {
 		fmt.Println("key error:", err)
 		return
@@ -998,7 +1030,7 @@ func extractMetadata(args []string) (string, []string, error) {
 // can state them is by construction the issuer, and one that gets them wrong is
 // told so rather than having an unauthorized transaction relayed for it.
 func (sw *SPVWallet) assetOp(base, keyFile, op string, args []string, save func()) {
-	w, _, err := wallet.LoadOrCreateEncrypted(keyFile, walletPassphrase())
+	w, _, err := openKeyFile(keyFile)
 	if err != nil {
 		fmt.Println("key error:", err)
 		return

@@ -176,13 +176,10 @@ func htlcSpend(args []string, claim bool) {
 		kind, what, short(tx.Hash()), short(addr), short(*to))
 }
 
-// loadWallet loads a wallet key file, honouring DNAS_WALLET_PASSPHRASE for
-// at-rest encryption (the same convention the node uses).
+// loadWallet loads an existing key file: DNAS_WALLET_PASSPHRASE, or a
+// terminal prompt, for an encrypted one (see keys.go).
 func loadWallet(path string) (*wallet.Wallet, error) {
-	if pass := walletPassphrase(); pass != "" {
-		return wallet.LoadEncrypted(path, pass)
-	}
-	return wallet.Load(path)
+	return loadKeyFile(path)
 }
 
 // account mirrors the JSON returned by GET /account/{addr}.

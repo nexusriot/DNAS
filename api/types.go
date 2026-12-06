@@ -43,7 +43,10 @@ type InfoResponse struct {
 	Mining       bool           `json:"mining"`
 	AddressIndex bool           `json:"address_index"`
 	Faucet       bool           `json:"faucet"`
-	Webhooks     bool           `json:"webhooks"`
+	// FaucetPoWBits is the proof of work a faucet request must carry (0 = none;
+	// see GET /faucet/challenge). Only meaningful when Faucet is true.
+	FaucetPoWBits int  `json:"faucet_pow_bits,omitempty"`
+	Webhooks      bool `json:"webhooks"`
 
 	// BodyHeight and FilterBase say what this node can actually serve, so a
 	// client can tell "not in the chain" from "not visible from here".
@@ -77,6 +80,9 @@ type InfoResponse struct {
 	// Verifier reports whether this binary carries the browser verification
 	// bundle, so the explorer can say "not built" rather than failing oddly.
 	Verifier bool `json:"verifier"`
+	// APIAuth reports whether write endpoints require the bearer token, so a
+	// client (the explorer's Send form) can ask for one instead of failing.
+	APIAuth bool `json:"api_auth"`
 }
 
 // BalanceResponse is GET /balance/{address}.
@@ -123,14 +129,17 @@ type DropPeerResponse struct {
 // HealthResponse is GET /health. A non-empty Reasons is why the check failed,
 // and the HTTP status says so too (503), so a supervisor need not parse this.
 type HealthResponse struct {
-	OK           bool     `json:"ok"`
-	Network      string   `json:"network"`
-	Height       uint64   `json:"height"`
-	TipAge       string   `json:"tip_age"`
-	Peers        int      `json:"peers"`
-	BlocksBehind uint64   `json:"blocks_behind"`
-	Mempool      int      `json:"mempool"`
-	Reasons      []string `json:"reasons"`
+	OK           bool   `json:"ok"`
+	Network      string `json:"network"`
+	Height       uint64 `json:"height"`
+	TipAge       string `json:"tip_age"`
+	Peers        int    `json:"peers"`
+	BlocksBehind uint64 `json:"blocks_behind"`
+	Mempool      int    `json:"mempool"`
+	// StateFlush reports the disk-state ledger's flush outcomes (all zero
+	// unless -diskstate is on).
+	StateFlush core.StateFlushStatus `json:"state_flush"`
+	Reasons    []string              `json:"reasons"`
 }
 
 // AddressResponse is GET /address: this node's own wallet address.
@@ -165,8 +174,11 @@ type TxSubmitResponse struct {
 // AssetResponse is GET /asset/{id}: one asset and who holds it.
 type AssetResponse struct {
 	Asset   core.AssetInfo     `json:"asset"`
-	Holders []core.AssetHolder `json:"holders"`
-	Held    uint64             `json:"held"`
+	Holders []core.AssetHolder `json:"holders"` // this page of them (?from/?limit/?last)
+	Held    uint64             `json:"held"`    // summed over ALL holders, not the page
+	// HoldersTotal is how many holders there are in all, so a client paging
+	// through them knows when it has seen every one.
+	HoldersTotal int `json:"holders_total"`
 }
 
 // SendResponse is POST /send.
@@ -200,6 +212,22 @@ type FaucetResponse struct {
 	Amount    uint64 `json:"amount"`
 	AmountFmt string `json:"amount_fmt"`
 	Cooldown  string `json:"cooldown"`
+}
+
+// FaucetInfoResponse is GET /info on the public faucet listener (-faucetlisten):
+// enough for the faucet page, and nothing that is not already public.
+type FaucetInfoResponse struct {
+	Network   string `json:"network"`
+	Height    uint64 `json:"height"`
+	Peers     int    `json:"peers"`
+	Enabled   bool   `json:"enabled"`
+	Amount    uint64 `json:"amount"`
+	AmountFmt string `json:"amount_fmt"`
+	Cooldown  string `json:"cooldown"`
+	PoWBits   int    `json:"pow_bits"`
+	// BudgetLeftFmt is what the hourly budget can still pay out right now
+	// ("unlimited" when there is no budget).
+	BudgetLeftFmt string `json:"budget_left_fmt"`
 }
 
 // EstimateFeeResponse is GET /estimatefee. Every figure is PER BYTE.
@@ -286,6 +314,12 @@ type generateRequest struct {
 // faucetRequest is POST /faucet.
 type faucetRequest struct {
 	Address string `json:"address"`
+	// Challenge and Nonce are the proof of work when the faucet requires one:
+	// a challenge from GET /faucet/challenge and a nonce such that
+	// sha256(challenge + address + nonce) has the challenge's bits of leading
+	// zeros.
+	Challenge string `json:"challenge,omitempty"`
+	Nonce     string `json:"nonce,omitempty"`
 }
 
 // sendRequest is POST /send. Nonce is a pointer so that "not supplied" (pick the

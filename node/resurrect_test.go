@@ -64,7 +64,7 @@ func TestReorgReturnsOrphanedTxsToMempool(t *testing.T) {
 	suffix := []core.Block{mineWith(t, rival, carol, nil), mineWith(t, rival, carol, nil)}
 
 	p, _ := bufPeer()
-	n.onBlocks(p, suffix)
+	deliverBlocks(n, p, suffix)
 
 	if n.chain.Tip().Hash != rival.Tip().Hash {
 		t.Fatal("node did not reorg onto the heavier branch")
@@ -114,7 +114,7 @@ func TestReorgKeepsTxsConfirmedByBothBranches(t *testing.T) {
 	}
 
 	p, _ := bufPeer()
-	n.onBlocks(p, suffix)
+	deliverBlocks(n, p, suffix)
 
 	if n.chain.Tip().Hash != rival.Tip().Hash {
 		t.Fatal("node did not reorg onto the heavier branch")
@@ -154,7 +154,7 @@ func TestReorgDropsResurrectedTxsTheWinnerSupersedes(t *testing.T) {
 	}
 
 	p, _ := bufPeer()
-	n.onBlocks(p, suffix)
+	deliverBlocks(n, p, suffix)
 
 	if n.chain.Tip().Hash != rival.Tip().Hash {
 		t.Fatal("node did not reorg onto the heavier branch")

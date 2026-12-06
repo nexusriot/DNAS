@@ -217,30 +217,61 @@ func (bc *Blockchain) offloadLocked() {
 	}
 }
 
-// bodyLocked returns the block at height with its body, fetching it from the
-// log when it is cold. A height that has no body anywhere, or whose record
-// cannot be read or does not match the header the chain holds, comes back as
-// the header-only placeholder — exactly what every caller already treats as
-// "not available" — and a failed read is counted rather than hidden. bc.mu held
-// (read is enough). height must be < len(bc.blocks).
-func (bc *Blockchain) bodyLocked(height uint64) Block {
+// ErrBodyUnavailable is returned when a block body this node SHOULD have —
+// one offloaded to the block log rather than pruned — cannot be read back: the
+// read failed, or the record does not match the header the chain holds.
+//
+// It is deliberately distinct from ErrPrunedBody (the body is gone by design)
+// and from "not found" (no such block or transaction): a caller serving a peer
+// or an API client should report it as a local storage fault, not as an answer
+// about the chain.
+var ErrBodyUnavailable = errors.New("block body unavailable: reading it back from the block log failed")
+
+// bodyLockedErr returns the block at height with its body, fetching it from
+// the log when it is cold.
+//
+// A height that has no body ANYWHERE — pruned, or below a fast-sync snapshot —
+// comes back as the header-only placeholder with a nil error: that is the
+// node's documented shape, and callers test IsPlaceholder for it. A cold body
+// whose record cannot be read, or does not match the header the chain holds,
+// is an error wrapping ErrBodyUnavailable (and is counted). It used to come
+// back as the placeholder too, which every caller then treated as "pruned":
+// BlocksRange served empty bodies to a syncing peer, FindTxProof could answer
+// Found with no proof, and Save exported a chain Load could not replay.
+//
+// bc.mu held (read is enough). height must be < len(bc.blocks).
+func (bc *Blockchain) bodyLockedErr(height uint64) (Block, error) {
 	b := bc.blocks[height]
 	if bc.offloadKeep == 0 || height == 0 || height >= bc.coldTo || !b.IsPlaceholder() {
-		return b
+		return b, nil
 	}
 	if height < bc.goneBelow || bc.store == nil {
-		return b // no body exists to fetch
+		return b, nil // no body exists to fetch
 	}
 	if got, ok := bc.cold.get(height); ok {
-		return got
+		return got, nil
 	}
 	got, err := bc.store.readBlock(height)
-	if err != nil || got.Hash != b.Hash || got.Index != height {
+	if err == nil && (got.Hash != b.Hash || got.Index != height) {
+		err = fmt.Errorf("record is block %d/%.16s, the chain holds %.16s", got.Index, got.Hash, b.Hash)
+	}
+	if err != nil {
 		bc.cold.fail()
-		return b
+		return b, fmt.Errorf("%w (height %d): %v", ErrBodyUnavailable, height, err)
 	}
 	bc.cold.put(height, got)
-	return got
+	return got, nil
+}
+
+// bodyLocked is bodyLockedErr for the callers whose answer is ADVISORY and for
+// which a placeholder is already an honest "no body here": a statistics window,
+// a filter (served only from a body; see BlockFilterAt), an address-history
+// page. A failed read is still counted in OffloadStats.Errors. Anything that
+// hands a body to someone who will rely on it — a peer, a proof, an export —
+// uses bodyLockedErr instead. bc.mu held.
+func (bc *Blockchain) bodyLocked(height uint64) Block {
+	b, _ := bc.bodyLockedErr(height)
+	return b
 }
 
 // readBlock decodes the record for the block at the given height.

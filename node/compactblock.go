@@ -171,10 +171,17 @@ func (n *Node) announceBlock(b core.Block, except *peer) {
 	}
 	n.peersMu.Unlock()
 
+	hdrs := Message{Type: MsgHeaders, From: b.Index, Headers: []core.Header{b.Header()}}
 	for _, p := range targets {
-		if cmpct.Type != "" && p.supports(CapCompact) {
+		switch {
+		case cmpct.Type != "" && p.supports(CapCompact):
 			p.send(cmpct)
-		} else {
+		case p.sendHeaders.Load():
+			// The peer asked (sendheaders) to be given the header itself, which
+			// it can validate and request the body for without a getheaders
+			// round trip.
+			p.send(hdrs)
+		default:
 			p.send(inv)
 		}
 	}
@@ -205,13 +212,11 @@ func (n *Node) onCompactBlock(p *peer, cb *CompactBlock) {
 	// validates it in context — compact relay is an optimisation, not a route.
 	tip := n.chain.Tip()
 	if cb.Header.PrevHash != tip.Hash || cb.Header.Index != tip.Index+1 {
-		p.send(Message{Type: MsgGetData, Index: cb.Header.Index})
+		p.send(Message{Type: MsgGetData, Index: cb.Header.Index, Hash: hash})
 		return
 	}
 	if cb.Header.Bits != n.chain.NextBits() || !cb.Header.HasValidPoW() {
-		if n.bans.add(p.id, banInvalidBlock) {
-			Warnf("peer banned", "peer", short(p.id), "reason", "compact block with invalid proof of work")
-		}
+		n.misbehaving(p, banInvalidBlock, "compact block with invalid proof of work")
 		return
 	}
 
@@ -278,7 +283,7 @@ func (n *Node) onBlockTxn(p *peer, hash string, txs []core.Transaction) {
 	if len(txs) != len(pb.missing) {
 		// The peer did not send what was asked for; fall back rather than assemble
 		// a block from a list whose positions no longer line up.
-		p.send(Message{Type: MsgGetData, Index: pb.header.Index})
+		p.send(Message{Type: MsgGetData, Index: pb.header.Index, Hash: pb.header.Hash})
 		return
 	}
 	for i, pos := range pb.missing {
@@ -307,7 +312,7 @@ func (n *Node) completeBlock(p *peer, h core.Header, txs []core.Transaction) {
 		Debugf("compact block did not reconstruct; fetching in full",
 			"hash", short(h.Hash), "height", h.Index)
 		n.compactMiss.Add(1)
-		p.send(Message{Type: MsgGetData, Index: h.Index})
+		p.send(Message{Type: MsgGetData, Index: h.Index, Hash: h.Hash})
 		return
 	}
 	n.compactHit.Add(1)

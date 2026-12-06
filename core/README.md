@@ -182,7 +182,13 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
 - `asset.go` — native tokens: `AssetIssue`, `AssetID` (bound to issuer+ticker+nonce),
   ticker validation, and copy-on-write asset-balance updates. Balances live in
   `Account.Assets` and are committed in the state root (`stateLeaf`), so a coin-only
-  account is unchanged and asset balances are light-client-provable.
+  account is unchanged and asset balances are light-client-provable. `AssetOpSeal`
+  (`"seal"`) gives up minting for good.
+- `assetsupply.go` — committed asset supply (`UpgradeAssetSupply`): each
+  issuance from the activation height writes a supply record under a reserved
+  `\x00asset:<id>` state key (its own trie domain tag), mints are capped by the
+  asset's TOTAL and refused once fixed, burns lower it, a seal fixes it.
+  `AssetSupply(id)` reads the record; pre-upgrade assets have none.
 - `Mempool` — pool of pending transactions bounded in **both** count and bytes
   (`DefaultMempoolBytes`, 32 MiB; `NewMempoolWithLimits`) with lowest-*rate*
   eviction (fee per byte), replace-by-fee (fee-bumping), expiry pruning, and
@@ -204,7 +210,15 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   next `capacityBytes` of block space (0 when uncongested), and `Stats()` buckets
   the queue by fee rate (served at `/mempool/stats`) so a sender can see what the
   queue is actually paying rather than only how deep it is. A **fee sponsor** is
-  held to every fee it has promised across the pool, not one at a time.
+  held to every fee it has promised across the pool, not one at a time, with a
+  checked running total; any `Fee` (or coin `Amount+Fee`) above `MaxMoney` is
+  refused at admission. `Reconcile` uses admission's rule (confirmed spendable +
+  pending credit) to a fixed point, so CPFP children survive. `PendingView(addr)`
+  (`mempool_pending.go`) reports an address's pending debits — including the fees
+  it sponsors — pending credits, next nonce and projected balance.
+  `SelectTemplate` is `Select` plus the parent/base fee/bits it chose against,
+  all under one chain read lock. **Lock order is mempool → chain**: never take
+  the mempool lock while holding the chain's.
 - `state.go` — the header's **state root**, now the root of the trie below rather
   than a Merkle fold over the sorted accounts. That is what makes **absence**
   provable: `ProveAccount` answers for an address with no account, and
@@ -249,10 +263,16 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   cannot fill the pool with unminable work, and package fee rates so a child
   can unstick its parent. The ancestor and descendant counts are over OTHER
   senders only — a sender's own nonce run is bounded by `MaxPerSender`.
-- `statetrie.go` — the **incremental state commitment**: a retained,
-  LRU-bounded `NodeStore` and a committer that updates only the accounts a
-  block touched. The store is a cache, never a source of truth: a miss falls
-  back to the whole-set rebuild, which is also what repopulates it.
+- `statetrie.go` — the **incremental state commitment**: a retained, bounded
+  `NodeStore` and a committer that updates only the accounts a block touched.
+  The store is a cache, never a source of truth: a miss falls back to the
+  whole-set rebuild, which is also what repopulates it (with the finished trie
+  only, not every intermediate version the build wrote). Each commit tells the
+  store which nodes it replaced, and those are evicted first, oldest first; LRU
+  applies only when none are left. That keeps the live trie cached while it
+  fits. Plain LRU evicted it, because old versions written by recent blocks
+  looked more recently used than live nodes deep in the ledger. Fallbacks are
+  counted (`TrieRebuilds`, `dnas_trie_rebuilds_total`).
 - `disknodes.go` — the same trie-node cache on disk (`-triecache N`,
   `OpenDiskNodeStore`, `<db>.trie`): a fixed-size open-addressed table with no
   resident index, possible because a node named by its own hash can never be
@@ -267,7 +287,11 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   sorted, immutable file plus an overlay of unflushed writes. `Snapshot` copies
   only the overlay and shares the file, which is what keeps a reorg or candidate
   block from costing as much as the ledger. The block log stays authoritative —
-  the file is rebuilt by replay on open.
+  the file is rebuilt by replay on open. Every length read from the file is
+  bounded (`maxAccountRecordBytes` and the data region) before it sizes an
+  allocation. `Blockchain.StateFlushStatus()` reports flush successes, failures,
+  the consecutive-failure streak, the last error and the overlay size, for health
+  and metrics.
 - `addrlog.go` — the durable address index: `+`/`-` records appended as blocks
   connect and disconnect, with only per-address offsets in RAM. A log built for
   a different tip is rebuilt from the blocks rather than trusted.
@@ -309,10 +333,14 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   the record buffer so a field never pins a whole block).
 - `offload.go` — `EnableOffload(keep)` / `OpenWith(path, OpenOptions{Offload})`:
   keep the last `keep` bodies in memory and read older ones back from the block
-  log through `bodyLocked` (a positioned read behind a 64-entry LRU, checked
-  against the header's hash). Every body reader goes through that accessor
-  (`BlockAt`, `BlocksRange`, `FindTx`/`FindTxProof`, filters, the address index,
-  `Stats`/`Series`, `Blocks`, `Save`). `coldTo` is the first height with a
+  log through `bodyLockedErr` (a positioned read behind a 64-entry LRU, checked
+  against the header's hash). A failed cold read is `ErrBodyUnavailable`, never a
+  silent placeholder: `BlocksRange` stops at it (`BlocksRangeErr` reports it),
+  `FindTxProofErr` distinguishes `ErrTxNotFound` / `ErrPrunedBody` /
+  `ErrBodyUnavailable` (`FindTxProof` never reports `Found` without a proof),
+  `BlockBodyAt` returns it, and `Save` (which now streams and fsyncs) refuses
+  rather than export a chain `Load` cannot replay. Advisory readers (filters,
+  stats, address history) use `bodyLocked`, which treats a failure as "no body". `coldTo` is the first height with a
   resident body and `goneBelow` the prefix with no body anywhere, so
   `BodyHeight`/`HasBody` stay truthful. Opening streams the log
   (`openStoreFileSink`) so the peak is the window. Exclusive with pruning;

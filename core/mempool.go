@@ -53,6 +53,16 @@ type AccountSource interface {
 // mined — an address holding nothing can sign transactions at nonces 1..N,
 // skipping 0, and they are admitted, never selected, never expire and never pay a
 // fee, evicting everyone's real payments for nothing.
+//
+// LOCK ORDER: mempool → chain. Admission, Reconcile, PendingView and the
+// package walks read the bound AccountSource (the chain, which takes its own
+// read lock) while holding m.mu. Nothing may therefore take m.mu while holding
+// the chain's lock: a goroutine holding bc.mu.RLock and waiting for m.mu,
+// against one holding m.mu and waiting for bc.mu.RLock behind a queued
+// AddBlock writer, is a three-way deadlock. Select honours this by
+// snapshotting the pool first and only then taking the chain's read lock (see
+// SelectTemplate). Callers outside core must not call into the mempool from a
+// callback that runs under the chain lock.
 type Mempool struct {
 	mu  sync.Mutex
 	txs map[string]Transaction
@@ -191,7 +201,10 @@ func (m *Mempool) insertLocked(h string, tx Transaction) {
 	byNonce[tx.Nonce] = h
 	m.bytes += tx.Size()
 	if tx.IsSponsored() {
-		m.sponsored[tx.FeePayer] += tx.Fee
+		// Saturating, never wrapping: a wrapped total reads as a SMALL commitment
+		// and would let a sponsor queue fees it can never pay. Admission refuses
+		// any fee above MaxMoney, so in practice this never saturates.
+		m.sponsored[tx.FeePayer] = addSat(m.sponsored[tx.FeePayer], tx.Fee)
 	}
 	m.indexCreditsLocked(h, tx)
 }
@@ -208,8 +221,10 @@ func (m *Mempool) deleteLocked(h string) {
 		m.bytes = 0 // defensive: the total is derived, never authoritative
 	}
 	if tx.IsSponsored() {
-		if m.sponsored[tx.FeePayer] -= tx.Fee; m.sponsored[tx.FeePayer] == 0 {
-			delete(m.sponsored, tx.FeePayer)
+		if cur := m.sponsored[tx.FeePayer]; cur <= tx.Fee {
+			delete(m.sponsored, tx.FeePayer) // never wrap below zero
+		} else {
+			m.sponsored[tx.FeePayer] = cur - tx.Fee
 		}
 	}
 	if byNonce := m.bySender[tx.From]; byNonce != nil {
@@ -235,6 +250,67 @@ func txCoinCost(tx Transaction) uint64 {
 		return ^uint64(0) // overflowing: unaffordable by construction (CheckTxSanity rejects it)
 	}
 	return out + fee
+}
+
+// checkMoneyRange is relay policy: a transaction whose fee, or whose coin
+// outputs plus fee, exceed every coin that will ever exist (MaxMoney) can never
+// be paid for by anyone, so it is refused before any running total sees it.
+//
+// CheckTxSanity only proves that Amount+Fee does not WRAP. That left a fee of
+// 2^64-1 admissible on its own, and every pool total that summed such fees —
+// the per-sponsor commitment, a package's fee sum — could wrap instead. Bounding
+// each fee by MaxMoney (about 2^51) means a sum of thousands of them still fits.
+func checkMoneyRange(tx Transaction) error {
+	if tx.Fee > MaxMoney {
+		return fmt.Errorf("fee %d exceeds the total money supply %d", tx.Fee, MaxMoney)
+	}
+	if tx.IsIssue() || tx.IsAssetTransfer() || tx.IsAssetOp() || tx.IsNameOp() {
+		return nil // Amount is asset units (or unused), not coin
+	}
+	out, ok := tx.TotalOut()
+	if !ok || out > MaxMoney || out+tx.Fee > MaxMoney {
+		return fmt.Errorf("amount plus fee exceeds the total money supply %d", MaxMoney)
+	}
+	return nil
+}
+
+// NameSource is the optional extension of AccountSource that lets admission
+// check name ownership. *Blockchain implements it.
+type NameSource interface {
+	LookupName(name string) (NameRecord, bool)
+}
+
+// nameOwnershipLocked refuses a renew, transfer or release from an address
+// that neither holds the name at the tip nor is about to receive it from a
+// transaction already queued (its own registration, or a transfer to it).
+//
+// Select already skips such an operation (nameOpMineable), but admitting it
+// left it in the pool for good, holding the sender's nonce: every later
+// transaction from that sender was refused as a gap or an under-priced
+// replacement. Registration is left to Select, because a lease that lapses at
+// the next height is free for the block being built and the tip cannot say so.
+// m.mu held; the chain lock is taken after it (mempool → chain order).
+func (m *Mempool) nameOwnershipLocked(tx Transaction) error {
+	if !tx.IsNameOp() || tx.Name == nil || tx.Name.Op == NameOpRegister {
+		return nil
+	}
+	ns, ok := m.accounts.(NameSource)
+	if !ok {
+		return nil
+	}
+	if rec, held := ns.LookupName(tx.Name.Name); held && rec.Owner == tx.From {
+		return nil
+	}
+	for _, q := range m.txs {
+		if !q.IsNameOp() || q.Name == nil || q.Name.Name != tx.Name.Name {
+			continue
+		}
+		if (q.Name.Op == NameOpRegister && q.From == tx.From) ||
+			(q.Name.Op == NameOpTransfer && q.Name.Target == tx.From) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s does not hold the name %q", tx.From, tx.Name.Name)
 }
 
 // admissibleLocked reports whether tx could plausibly be mined, given the
@@ -275,6 +351,9 @@ func (m *Mempool) admissibleLocked(tx Transaction, replacing string) error {
 		if tx.Nonce != next {
 			return fmt.Errorf("nonce %d leaves a gap: the next usable nonce for this sender is %d", tx.Nonce, next)
 		}
+	}
+	if err := m.nameOwnershipLocked(tx); err != nil {
+		return err
 	}
 	// Affordability across the sender's whole queue. Overflow is impossible here:
 	// CheckTxSanity has already rejected an amount+fee that wraps, and the running
@@ -324,10 +403,22 @@ func (m *Mempool) sponsorAffordableLocked(tx Transaction, replacing string) erro
 	committed := m.sponsored[tx.FeePayer]
 	if replacing != "" {
 		if old, ok := m.txs[replacing]; ok && old.IsSponsored() && old.FeePayer == tx.FeePayer {
-			committed -= old.Fee // the replacement displaces it, so its fee is released
+			if committed >= old.Fee {
+				committed -= old.Fee // the replacement displaces it, so its fee is released
+			} else {
+				committed = 0
+			}
 		}
 	}
+	// Checked, not wrapping. `committed + tx.Fee` used to be a plain add, so a
+	// fee near 2^64 wrapped the total to a small number, passed this check, and
+	// was admitted; Reconcile then kept it because the stored total had wrapped
+	// the same way. It was never mineable, never evicted (its fee RATE is
+	// enormous) and pushed honest payments out of a full pool.
 	total := committed + tx.Fee
+	if total < committed {
+		return fmt.Errorf("fee sponsor %s: queued fees overflow (%d + %d)", tx.FeePayer, committed, tx.Fee)
+	}
 	if spendable := m.accounts.SpendableBalance(tx.FeePayer); total > spendable {
 		return fmt.Errorf("fee sponsor %s cannot afford the fees it has queued: %d needed, %d spendable",
 			tx.FeePayer, total, spendable)
@@ -354,6 +445,9 @@ func (m *Mempool) Add(tx Transaction) (bool, error) {
 	// rejected — block production stops until the transaction is evicted. This is
 	// the same function block application uses, so the two cannot drift apart.
 	if err := CheckTxSanity(tx); err != nil {
+		return false, err
+	}
+	if err := checkMoneyRange(tx); err != nil {
 		return false, err
 	}
 	// Then the cheap policy checks, and only then the signature — verification is
@@ -582,6 +676,21 @@ func (m *Mempool) PruneExpired(tipHeight uint64) int {
 // Without this, a reorg or a block from another sender's payment could leave the
 // pool holding permanently unmineable work — occupying slots that real payments
 // need. Nodes call it after every tip change.
+//
+// "Affordable" is the SAME rule admission applies (admissibleLocked): the
+// sender's confirmed spendable balance PLUS the coin queued transactions are
+// paying it (pendingCreditLocked). Reconcile used to count the confirmed
+// balance alone, so the first block that left a parent out evicted every child
+// spending the parent's output — child-pays-for-parent undone by the very next
+// tip change. Because dropping one entry can withdraw the credit another sender
+// was counting on, the passes repeat until nothing changes (a fixed point).
+//
+// The fixed point is the GREATEST one, exactly as admission's rule is: two
+// transactions that pay each other can keep each other alive although neither
+// sender could fund its own. Select never mines such a pair (it simulates
+// credits in order), so they sit at the top of their runs as the first
+// eviction candidates until they expire. That exposure predates this rule —
+// admission accepts the same shape — and is documented in DESIGN §21.
 func (m *Mempool) Reconcile(tipHeight uint64) int {
 	dropped := m.PruneExpired(tipHeight)
 	m.mu.Lock()
@@ -589,13 +698,41 @@ func (m *Mempool) Reconcile(tipHeight uint64) int {
 	if m.accounts == nil {
 		return dropped
 	}
-	// Sponsors first: a payer that can no longer cover everything it promised has
-	// its cheapest sponsorships dropped. Doing this before the per-sender pass lets
-	// that pass clean up anything left stranded behind the resulting nonce gap.
-	dropped += m.reconcileSponsorsLocked()
-	for sender, byNonce := range m.bySender {
+	// Every productive round drops at least one entry, so the pool size bounds
+	// the number of rounds; the explicit bound is only a guard.
+	for round := 0; round <= len(m.txs)+1; round++ {
+		// Sponsors first: a payer that can no longer cover everything it promised
+		// has its cheapest sponsorships dropped. Doing this before the per-sender
+		// pass lets that pass clean up anything left stranded behind the
+		// resulting nonce gap.
+		n := m.reconcileSponsorsLocked()
+		n += m.reconcileSendersLocked()
+		dropped += n
+		if n == 0 {
+			break
+		}
+	}
+	return dropped
+}
+
+// reconcileSendersLocked is one per-sender pass of Reconcile: keep each
+// sender's contiguous run from its confirmed nonce while it stays affordable
+// against confirmed spendable balance plus pending credit, drop the rest.
+// Returns how many entries it dropped. m.mu held.
+func (m *Mempool) reconcileSendersLocked() int {
+	dropped := 0
+	senders := make([]string, 0, len(m.bySender))
+	for sender := range m.bySender {
+		senders = append(senders, sender)
+	}
+	sort.Strings(senders) // deterministic: credit read by later senders depends on earlier drops
+	for _, sender := range senders {
+		byNonce := m.bySender[sender]
+		if len(byNonce) == 0 {
+			continue
+		}
 		confirmed := m.accounts.Account(sender).Nonce
-		spendable := m.accounts.SpendableBalance(sender)
+		spendable := addSat(m.accounts.SpendableBalance(sender), m.pendingCreditLocked(sender))
 		nonces := make([]uint64, 0, len(byNonce))
 		for n := range byNonce {
 			nonces = append(nonces, n)
@@ -607,7 +744,7 @@ func (m *Mempool) Reconcile(tipHeight uint64) int {
 			h := byNonce[n]
 			keep := n == want
 			if keep {
-				if total += txCoinCost(m.txs[h]); total > spendable {
+				if total = addSat(total, txCoinCost(m.txs[h])); total > spendable {
 					keep = false
 				}
 			}
@@ -834,6 +971,30 @@ type selCandidate struct {
 	rate float64
 }
 
+// nameOpMineable reports whether a name operation would be accepted against the
+// name's record as it stands, at the height the block is being built for. It
+// mirrors applyNameOp's ownership rules: a registration needs the name to be
+// free (never claimed, or lapsed), and everything else needs the sender to hold
+// it right now.
+//
+// The height matters: a lease that expires exactly at mineHeight is already
+// free for the block being built, so asking at the tip would refuse a
+// registration that consensus would accept.
+//
+// bc.mu must be held (read is enough): Select reads the whole chain under one
+// lock, and a nested RLock can deadlock behind a waiting writer.
+func nameOpMineable(bc *Blockchain, tx Transaction, mineHeight uint64) bool {
+	rec := NameRecord{Name: tx.Name.Name}
+	if acc, ok := bc.state.Lookup(nameStateKey(tx.Name.Name)); ok {
+		rec = nameRecordOf(tx.Name.Name, acc)
+	}
+	held := rec.heldAt(mineHeight)
+	if tx.Name.Op == NameOpRegister {
+		return !held
+	}
+	return held && rec.Owner == tx.From
+}
+
 // Select greedily chooses transactions that form a valid sequence on top of the
 // current chain state: each must have the sender's next nonce, be affordable, and
 // pay at least its per-byte base fee. It is bounded by both max transactions and
@@ -857,38 +1018,68 @@ type selCandidate struct {
 // What it chooses is unchanged, with one deliberate exception: ties on fee rate
 // now break on the transaction hash instead of on Go's map iteration order, so
 // two nodes with the same mempool build the same block template.
-// nameOpMineable reports whether a name operation would be accepted against the
-// name's record as it stands, at the height the block is being built for. It
-// mirrors applyNameOp's ownership rules: a registration needs the name to be
-// free (never claimed, or lapsed), and everything else needs the sender to hold
-// it right now.
 //
-// The height matters: a lease that expires exactly at mineHeight is already
-// free for the block being built, so asking at the tip would refuse a
-// registration that consensus would accept.
-func nameOpMineable(bc *Blockchain, tx Transaction, mineHeight uint64) bool {
-	rec, _ := bc.LookupName(tx.Name.Name)
-	held := rec.heldAt(mineHeight)
-	if tx.Name.Op == NameOpRegister {
-		return !held
-	}
-	return held && rec.Owner == tx.From
+// The chain is read ONCE, under a single read lock held for the whole
+// selection (see SelectTemplate). It used to take a separate lock per lookup —
+// tip height, base fee, then every account — so a block landing mid-select
+// produced a set chosen half against the old tip and half against the new one,
+// which the chain then rejected.
+func (m *Mempool) Select(bc *Blockchain, max int) []Transaction {
+	return m.SelectTemplate(bc, max).Txs
 }
 
-func (m *Mempool) Select(bc *Blockchain, max int) []Transaction {
-	mineHeight := bc.Height() + 1 // the block we're selecting for
-	baseFee := bc.NextBaseFee()   // the next block's base fee (per byte); txs must cover it
+// TemplateBase is everything a block template needs from the chain, read in
+// the same critical section as the transactions chosen for it: the parent it
+// builds on, the height, base fee and difficulty the block must carry, and the
+// selected transactions. Building a candidate from these fields (rather than
+// from separate Tip/NextBaseFee/NextBits calls around Select) means a block
+// landing between the reads cannot produce a template that mixes two tips.
+type TemplateBase struct {
+	Height        uint64        // height of the block being built
+	PrevHash      string        // the tip it builds on
+	PrevTimestamp int64         // the tip's timestamp (a candidate must exceed it)
+	BaseFee       uint64        // the per-byte base fee the block must carry
+	Bits          uint32        // the difficulty target the block must meet
+	Txs           []Transaction // selected transactions, in block order
+}
 
+// SelectTemplate is Select plus the chain fields the selection was made
+// against, all from one consistent read of the chain.
+//
+// Lock order: the mempool is snapshotted FIRST (its own lock, which may read
+// the chain under it — admission does), released, and only then is the chain's
+// read lock taken for the selection. Taking the chain lock first and the
+// mempool lock inside it would invert the documented mempool → chain order.
+func (m *Mempool) SelectTemplate(bc *Blockchain, max int) TemplateBase {
 	// Package rates, so a parent is judged by the best package it heads rather
 	// than by its own fee: a low-tip transaction at the front of a sender's run
 	// is otherwise a wall in front of everything behind it, however well those
 	// pay (child-pays-for-parent; see package.go).
 	effective := m.effectiveRates()
+	pool := m.All()
 
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+	tip := bc.blocks[len(bc.blocks)-1]
+	out := TemplateBase{
+		Height:        tip.Index + 1,
+		PrevHash:      tip.Hash,
+		PrevTimestamp: tip.Timestamp,
+		BaseFee:       expectedBaseFee(bc.blocks, uint64(len(bc.blocks))),
+		Bits:          expectedBits(bc.blocks, uint64(len(bc.blocks))),
+	}
+	out.Txs = m.selectLocked(bc, pool, effective, out.Height, out.BaseFee, max)
+	return out
+}
+
+// selectLocked is the selection itself. bc.mu is held for reading by the
+// caller; every chain read below uses the lock-free internals.
+func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map[string]float64,
+	mineHeight, baseFee uint64, max int) []Transaction {
 	// One pass over the pool: drop anything that can never go into this block,
 	// and cache what the loop below would otherwise recompute.
 	bySender := map[string][]selCandidate{}
-	for _, tx := range m.All() {
+	for _, tx := range pool {
 		size := tx.Size()
 		// Every consensus rule the block we are building will apply is checked
 		// here too. Selecting a transaction the chain then rejects does not just
@@ -948,18 +1139,38 @@ func (m *Mempool) Select(bc *Blockchain, max int) []Transaction {
 	// after block while both sat in the queue. The same reasoning as the asset
 	// and balance simulation above.
 	claimedNames := map[string]bool{}
+	// Committed asset supplies (assetsupply.go), simulated like balances: a
+	// mint against a fixed asset, or two mints that each fit the total alone
+	// and not together, would otherwise invalidate the candidate.
+	type supplySim struct {
+		rec     Account
+		tracked bool
+	}
+	supplyActive := IsUpgradeActive(UpgradeAssetSupply, mineHeight)
+	supplies := map[string]supplySim{}
+	supplyOf := func(id string) supplySim {
+		if s, ok := supplies[id]; ok {
+			return s
+		}
+		var s supplySim
+		if supplyActive {
+			s.rec, s.tracked = bc.state.Lookup(assetSupplyKey(id))
+		}
+		supplies[id] = s
+		return s
+	}
 	get := func(addr string) sim {
 		if s, ok := cache[addr]; ok {
 			return s
 		}
 		// Use the spendable balance so immature coinbase isn't selected — the
 		// miner would otherwise build a block its own consensus rules reject.
-		acc := bc.Account(addr)
+		acc := bc.state.Get(addr)
 		assets := make(map[string]uint64, len(acc.Assets))
 		for k, v := range acc.Assets {
 			assets[k] = v
 		}
-		s := sim{balance: bc.SpendableBalance(addr), nonce: acc.Nonce, assets: assets}
+		s := sim{balance: bc.spendableLocked(addr), nonce: acc.Nonce, assets: assets}
 		cache[addr] = s
 		return s
 	}
@@ -986,11 +1197,18 @@ func (m *Mempool) Select(bc *Blockchain, max int) []Transaction {
 				return false
 			}
 			held := s.assets[tx.AssetID]
+			sup := supplyOf(tx.AssetID)
 			switch tx.AssetOp.Op {
 			case AssetOpMint:
+				if sup.tracked && (sup.rec.Fixed || sup.rec.Supply+tx.AssetOp.Amount < sup.rec.Supply ||
+					sup.rec.Supply+tx.AssetOp.Amount > MaxAssetSupply) {
+					return false
+				}
 				return held+tx.AssetOp.Amount >= held && held+tx.AssetOp.Amount <= MaxAssetSupply
 			case AssetOpBurn:
 				return held >= tx.AssetOp.Amount
+			case AssetOpSeal:
+				return sup.tracked && !sup.rec.Fixed
 			default:
 				return false
 			}
@@ -1067,18 +1285,31 @@ func (m *Mempool) Select(bc *Blockchain, max int) []Transaction {
 			debitSponsor(pick)
 		case pick.IsIssue():
 			s.balance -= senderFee(pick)
-			s.assets[IssuedAssetID(pick.From, pick.Nonce, pick.Issue)] += pick.Issue.Supply
+			id := IssuedAssetID(pick.From, pick.Nonce, pick.Issue)
+			s.assets[id] += pick.Issue.Supply
 			cache[pick.From] = s
 			debitSponsor(pick)
+			if supplyActive {
+				supplies[id] = supplySim{tracked: true, rec: Account{
+					Owner: pick.From, Supply: pick.Issue.Supply, Fixed: pick.Issue.IsNonFungible()}}
+			}
 		case pick.IsAssetOp():
 			// Mirrors applyAssetOp: the fee in coin, the amount on the issuer's
 			// own holding, nothing moved to a recipient.
 			s.balance -= senderFee(pick)
+			sup := supplyOf(pick.AssetID)
 			switch pick.AssetOp.Op {
 			case AssetOpMint:
 				s.assets[pick.AssetID] += pick.AssetOp.Amount
+				sup.rec.Supply += pick.AssetOp.Amount
 			case AssetOpBurn:
 				s.assets[pick.AssetID] -= pick.AssetOp.Amount
+				sup.rec.Supply -= pick.AssetOp.Amount
+			case AssetOpSeal:
+				sup.rec.Fixed = true
+			}
+			if sup.tracked {
+				supplies[pick.AssetID] = sup
 			}
 			cache[pick.From] = s
 			debitSponsor(pick)

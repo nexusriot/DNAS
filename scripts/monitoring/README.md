@@ -3,7 +3,7 @@
 Two files, meant to be used together:
 
 - **`grafana-dashboard.json`** — 27 panels over the node's `/metrics`.
-- **`prometheus-alerts.yml`** — 16 rules, grouped by what has gone wrong.
+- **`prometheus-alerts.yml`** — 17 rules, grouped by what has gone wrong.
 
 A dashboard with fifty series and no alerting is a dashboard nobody opens. The
 rules are the half that wakes someone up, and they exist because this project

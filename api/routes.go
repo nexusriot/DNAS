@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/nexusriot/DNAS/core"
 	"github.com/nexusriot/DNAS/node"
@@ -144,7 +145,14 @@ func (s *Server) routes() []route {
 			at("/account/{address}", pathParam("address", "string", "the address to look up")).
 			out(core.Account{}).
 			does(s.account),
-		get("/mempool", "Every pending transaction").
+		get("/pending/", "Mempool view of one address: queued debits, sponsored fees, pending credit").
+			at("/pending/{address}", pathParam("address", "string", "the address to look up")).
+			describe("What the address could spend once everything queued is mined, and the nonce " +
+				"its next transaction should use. Wallets and explorers use it to show unconfirmed state.").
+			out(core.PendingView{}).
+			does(s.pending),
+		get("/mempool", "Pending transactions, paged (sorted by hash)").
+			query(listQuery()...).
 			out([]core.Transaction{}).
 			does(s.mempool),
 		get("/mempool/stats", "Fee-rate distribution of the pending queue").
@@ -216,11 +224,12 @@ func (s *Server) routes() []route {
 			out(node.ShareReport{}).
 			does(s.shares),
 		get("/assets", "Every issued native asset").
-			query(queryParam("ticker", "string", "return only assets with this ticker")).
+			query(append([]param{queryParam("ticker", "string", "return only assets with this ticker")}, listQuery()...)...).
 			out([]core.AssetInfo{}).
 			does(s.assets),
-		get("/asset/", "One asset and who holds it").
+		get("/asset/", "One asset and who holds it (holders paged)").
 			at("/asset/{id}", pathParam("id", "string", "the asset id")).
+			query(listQuery()...).
 			out(AssetResponse{}).
 			does(s.asset),
 		get("/address", "This node's own wallet address").
@@ -233,15 +242,28 @@ func (s *Server) routes() []route {
 			out(AddressHistoryResponse{}).
 			does(s.addressHistory),
 		post("/tx", "Submit a fully signed transaction").
+			describe("Send an Idempotency-Key header to make a retry safe: the same key " +
+				"with the same body replays the first answer instead of submitting again.").
 			in(core.Transaction{}).out(TxSubmitResponse{}).
-			does(s.guard(s.submitTx)),
+			does(s.guard(s.idempotent(s.submitTx))),
 		get("/tx/", "One transaction, confirmed or pending").
 			at("/tx/{hash}", pathParam("hash", "string", "the transaction id")).
 			out(core.Transaction{}).
 			does(s.txByHash),
 		post("/send", "Build, sign and broadcast a payment from the node's wallet").
+			describe("Send an Idempotency-Key header to make a retry safe: /send picks a fresh " +
+				"nonce each time, so a blind retry after a lost reply is a SECOND payment. With " +
+				"a key, the first answer is replayed for 24h; the same key with a different " +
+				"body is 422.").
 			in(sendRequest{}).out(SendResponse{}).
-			does(s.guard(s.send)),
+			does(s.guard(s.idempotent(s.send))),
+		post("/invoice", "Create a payment request; a `paid` event fires on /events when it settles").
+			in(InvoiceRequest{}).out(Invoice{}).
+			does(s.guard(s.createInvoice)),
+		get("/invoice/", "One payment request and whether it has been paid").
+			at("/invoice/{id}", pathParam("id", "string", "the invoice id")).
+			out(Invoice{}).
+			does(s.getInvoice),
 		post("/mine", "Turn the built-in miner on or off").
 			in(mineRequest{}).out(MineResponse{}).
 			does(s.guard(s.mine)),
@@ -264,6 +286,9 @@ func (s *Server) routes() []route {
 		post("/faucet", "Give coin away (testnet/regtest only)").
 			in(faucetRequest{}).out(FaucetResponse{}).
 			does(s.guard(s.faucet)),
+		get("/faucet/challenge", "A proof-of-work challenge to solve before POST /faucet").
+			out(node.FaucetChallenge{}).
+			does(s.faucetChallenge),
 		get("/estimatefee", "Recommended fee PER BYTE for confirmation within N blocks").
 			query(queryParam("blocks", "integer", "target confirmation depth")).
 			out(EstimateFeeResponse{}).
@@ -280,9 +305,13 @@ func (s *Server) routes() []route {
 		post("/vault/address", "Derive a time-delayed vault address (stateless)").
 			open().in(vaultRequest{}).out(VaultAddressResponse{}).
 			does(s.vaultAddress),
-		post("/wallet/hd", "Derive HD addresses from a mnemonic (stateless)").
-			open().in(walletHDRequest{}).out(WalletHDResponse{}).
-			does(s.walletHD),
+		post("/wallet/hd", "Derive HD addresses from a mnemonic (stateless; needs the token)").
+			describe("DEPRECATED. A mnemonic is every key it derives, and this sends one to a " +
+				"server — over plain HTTP unless -tls-cert is set. It answers 403 on a node with " +
+				"no DNAS_API_TOKEN and requires the token otherwise. Derive locally instead: " +
+				"`dnas wallet addresses` reads the phrase from stdin.").
+			in(walletHDRequest{}).out(WalletHDResponse{}).
+			does(s.requireToken(s.walletHD)),
 		get("/headers", "Block headers, paged — all a light client needs").
 			query(queryParam("from", "integer", "first height"),
 				queryParam("last", "integer", "return the newest N instead"),
@@ -318,7 +347,8 @@ func (s *Server) routes() []route {
 			at("/wasm/{file}", pathParam("file", "string", "dnas.wasm or wasm_exec.js")).
 			raw("application/wasm").
 			does(s.wasmAsset),
-		get("/names", "Every name the chain currently holds").
+		get("/names", "Names the chain currently holds, paged").
+			query(listQuery()...).
 			out([]core.NameRecord{}).
 			does(s.names),
 		get("/name/", "Resolve a name to the address it points at").
@@ -362,6 +392,14 @@ func (s *Server) routes() []route {
 				queryParam("limit", "integer", "how many (bounded server-side)")).
 			out([]string{}).
 			does(s.cfheaders),
+		post("/rpc", "JSON-RPC 2.0 over this route table").
+			describe("Method names are the operationIds in this document (get_info, " +
+				"get_balance_address, post_send, …); rpc.discover lists them. Params are an " +
+				"object: path parameters by name, the rest as the query (GET) or the body " +
+				"(POST). Each method needs the token exactly when its route does; batches of " +
+				"up to 20 calls are accepted.").
+			open().in(RPCRequest{}).out(RPCResponse{}).
+			does(s.jsonRPC),
 		get("/openapi.json", "This API's OpenAPI 3.1 document").
 			describe("Generated from the same route table that registers the handlers, so it " +
 				"cannot describe an endpoint that is not served or miss one that is.").
@@ -370,7 +408,14 @@ func (s *Server) routes() []route {
 		get("/metrics", "Prometheus exposition of the node's metrics").
 			raw("text/plain; version=0.0.4").
 			does(s.metrics),
-		get("/events", "Server-Sent Events: a live block and transaction stream").
+		get("/events", "Server-Sent Events: a live block, transaction and invoice stream").
+			describe("Every event carries a monotonic id. Reconnect with Last-Event-ID (or "+
+				"?since=ID) to be replayed what was missed from a bounded ring; when the ring "+
+				"no longer holds it, a `gap` event names the ids that were lost. Event types: "+
+				strings.Join(eventTypes, ", ")+".").
+			query(queryParam("type", "string", "comma-separated event types to receive (block,reorg,tx,paid)"),
+				queryParam("address", "string", "comma-separated addresses; only events touching them"),
+				queryParam("since", "integer", "replay events after this id (like Last-Event-ID)")).
 			raw("text/event-stream").
 			does(s.events),
 		get("/", "The web block explorer").

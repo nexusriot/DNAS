@@ -158,7 +158,7 @@ func nameSubmit(op string, args []string) {
 
 	base := ensureHTTP(*apiAddr)
 	adoptNetwork(base)
-	w, _, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+	w, _, err := openKeyFile(*keyFile)
 	if err != nil {
 		log.Fatalf("key: %v", err)
 	}

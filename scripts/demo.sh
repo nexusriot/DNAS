@@ -5,6 +5,9 @@
 #   - a signed transfer confirming on every node, with heights converging
 # Run: ./scripts/demo.sh   (edit the 190xx ports below if they are taken)
 set -uo pipefail
+# Throwaway demo keys in a temp dir, with no terminal to ask for a passphrase:
+# opt out of key-file encryption explicitly (it is on by default).
+export DNAS_WALLET_PLAINTEXT=1
 cd "$(dirname "$0")/.."
 
 BIN=$(mktemp -d)/dnas
@@ -36,19 +39,19 @@ wait_converge() {
 run() { ( cd "$1" && shift && exec "$BIN" node "$@" </dev/null ); }
 
 # node1: miner, no peers.  (stdin from /dev/null -> headless, no REPL)
-run "$DATA/n1" -listen :19000 -api :19080 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n1.log" 2>&1 &
+run "$DATA/n1" -listen :19000 -api 127.0.0.1:19080 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n1.log" 2>&1 &
 N1=$!
 wait_api localhost:19080
 
 # node2: connects to node1.
-run "$DATA/n2" -listen :19001 -api :19081 -peers localhost:19000 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n2.log" 2>&1 &
+run "$DATA/n2" -listen :19001 -api 127.0.0.1:19081 -peers localhost:19000 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n2.log" 2>&1 &
 N2=$!
 wait_api localhost:19081
 
 # node3: a third miner that knows ONLY node1 -- it must discover node2 by gossip.
 # Three racing miners produce frequent equal-work forks; the deterministic
 # tie-break (smaller tip hash wins) still converges them.
-run "$DATA/n3" -listen :19002 -api :19082 -peers localhost:19000 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n3.log" 2>&1 &
+run "$DATA/n3" -listen :19002 -api 127.0.0.1:19082 -peers localhost:19000 -mine -emptyinterval 2 -db chain.db -wallet w.json >"$DATA/n3.log" 2>&1 &
 N3=$!
 wait_api localhost:19082
 
@@ -58,7 +61,7 @@ echo "node1: $A1"
 echo "node3: $A3"
 
 echo; echo "== (4) auth: a node with the wrong -netkey is rejected =="
-run "$DATA/bad" -listen :19003 -api :19083 -peers localhost:19000 -netkey WRONG-KEY -db c.db -wallet w.json >"$DATA/bad.log" 2>&1 &
+run "$DATA/bad" -listen :19003 -api 127.0.0.1:19083 -peers localhost:19000 -netkey WRONG-KEY -db c.db -wallet w.json >"$DATA/bad.log" 2>&1 &
 BAD=$!
 sleep 3
 if grep -qi "handshake" "$DATA/bad.log"; then

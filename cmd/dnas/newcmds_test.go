@@ -249,7 +249,7 @@ func TestWatchOnlyExportRoundTrip(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "watch.json")
-	if err := sw.writeWatchOnly(path); err != nil {
+	if err := sw.writeWatchOnly(path, nil); err != nil {
 		t.Fatalf("export: %v", err)
 	}
 	raw, err := os.ReadFile(path)

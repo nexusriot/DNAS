@@ -153,7 +153,15 @@ func (n *Node) tryFork(p *peer, fork uint64, suffix, batch []core.Block, more bo
 	n.noteReorg(disconnected, n.resurrectTxs(disconnected))
 	n.afterNewBlock(true)
 	tip := n.chain.Tip()
-	Infof("reorged onto fork", "height", tip.Index, "hash", short(tip.Hash))
+	if len(disconnected) == 0 {
+		// The "fork" built on our tip: blocks that arrived out of order over a
+		// slow link and were connected through this path. Nothing was
+		// discarded, so calling it a reorg in the log sent operators looking
+		// for a chain split that never happened (noteReorg already skips it).
+		Infof("connected out-of-order blocks", "height", tip.Index, "added", len(suffix), "hash", short(tip.Hash))
+	} else {
+		Infof("reorged onto fork", "height", tip.Index, "depth", len(disconnected), "hash", short(tip.Hash))
+	}
 	n.broadcastExcept(Message{Type: MsgInv, Index: tip.Index, Hash: tip.Hash}, p)
 	if more { // the fork may run past what has arrived
 		p.send(n.getHeadersMsg())

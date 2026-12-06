@@ -5,6 +5,8 @@ import (
 	"net"
 	"strconv"
 	"time"
+
+	"github.com/nexusriot/DNAS/core"
 )
 
 // DNS seed bootstrapping.
@@ -62,7 +64,7 @@ func defaultSeedResolver(ctx context.Context, host string) ([]net.IP, error) {
 // "host:port". Nothing here dials: the addrman decides what is worth dialing,
 // under the same rules that govern every other address.
 func (n *Node) bootstrapFromDNSSeeds() int {
-	seeds := n.cfg.DNSSeeds
+	seeds := n.dnsSeeds()
 	if len(seeds) == 0 {
 		return 0
 	}
@@ -101,6 +103,60 @@ func (n *Node) bootstrapFromDNSSeeds() int {
 			}
 		}
 		Infof("DNS seed resolved", "seed", host, "addresses", taken)
+	}
+	return added
+}
+
+// usesNetworkSeeds reports whether the network's built-in seeds apply: only
+// when the operator configured no way of finding peers at all. Anyone who
+// passed -peers or -dnsseeds chose their own entry points, and a private or
+// test deployment must not start dialing a public seed behind their back.
+func (n *Node) usesNetworkSeeds() bool {
+	return len(n.cfg.Peers) == 0 && len(n.cfg.DNSSeeds) == 0
+}
+
+// dnsSeeds is the DNS seed list in force: the operator's, else the network's.
+func (n *Node) dnsSeeds() []string {
+	if len(n.cfg.DNSSeeds) > 0 {
+		return n.cfg.DNSSeeds
+	}
+	if n.usesNetworkSeeds() {
+		return core.Network().DNSSeeds
+	}
+	return nil
+}
+
+// staticSeeds is the static seed list in force: the operator's -seeds, else the
+// network's built-in list (under the same condition as its DNS seeds).
+func (n *Node) staticSeeds() []string {
+	if len(n.cfg.Seeds) > 0 {
+		return n.cfg.Seeds
+	}
+	if n.usesNetworkSeeds() {
+		return core.Network().Seeds
+	}
+	return nil
+}
+
+// bootstrapFromStaticSeeds is the fallback for when DNS is no help: a fixed
+// list of host:port addresses, added to the address manager as `new` entries
+// with no more standing than a gossiped address — exactly what a DNS seed's
+// answers get — and only while the node is short of addresses of its own.
+func (n *Node) bootstrapFromStaticSeeds() int {
+	seeds := n.staticSeeds()
+	if len(seeds) == 0 {
+		return 0
+	}
+	known, tried := n.addrs.Size()
+	if known+tried >= dnsSeedThreshold {
+		return 0
+	}
+	added := 0
+	for _, seed := range seeds {
+		host, port := splitSeed(seed, n.defaultPeerPort())
+		if n.addrs.Add(net.JoinHostPort(host, port), "seed") {
+			added++
+		}
 	}
 	return added
 }

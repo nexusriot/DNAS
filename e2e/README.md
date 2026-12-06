@@ -146,6 +146,12 @@ arm64 hosts resolve the same pin.
 | `TestIdentityPinning` | a pinned peer (`-peers` or `/addpeer`) accepted with the wrong key, or a node's identity missing from `/info` |
 | `TestSPVCrossChecksTheTip` | `spv -peers` confirming a tip through a peer that failed its pin |
 | `TestCLIHonoursTheAPIRateLimit` | `fastsync`/`spv` failing on a 429 instead of waiting out `Retry-After` |
+| `TestHTLCClaimAndRefund` | a hashlock opening to the wrong preimage, a refund mined before its timeout, or an early refund being dropped instead of waiting |
+| `TestAssetForCoinSwap` | `htlc swap` accepting a coin leg that outlives the asset leg, its addresses disagreeing with `htlc address`, or the preimage not being readable from the claim on-chain |
+| `TestNameServiceLifecycle` | register/renew/transfer/release not taking effect, `name resolve` not PROVING its answer (held and absent), or a stranger's transfer taking effect |
+| `TestScriptSpendEndToEnd` | a hashlock, 2-of-2 multisig or timelock script spendable with the wrong witness, or unspendable with the right one; a timelock mined early |
+| `TestChannelCloseEndToEnd` | funding a channel before its refund is armed, a stale settlement accepted, the close paying the wrong split, or a channel closed twice |
+| `TestChannelRefundAfterExpiry` | a funder taking the capacity back before the expiry, or being unable to after it |
 
 ## Adding a test
 
@@ -161,6 +167,13 @@ exit status is part of the contract (`dnas health`, `anchor verify`,
 `invoice watch`, `tx verify`) use `cliAllowFail` and assert on both. `cliEnv`
 passes a secret through the environment (a passphrase must not land in shell
 history or `ps`), and `cliStdin` drives the console.
+
+The contract flows (HTLC, swap, names, scripts, channels) start their nodes
+with `extra: noAPILimit` (`-apirate 0`): the light-wallet commands they drive
+fetch headers and proofs on every call, and the harness's own `generate` does
+not retry a 429 the way the CLI does. They also bind the API to `127.0.0.1` and
+pass `-api n.apiAddr` to every command, so a change to the default bind address
+or to when a token is required does not move them.
 
 Two things about the harness worth knowing before writing a test:
 

@@ -36,6 +36,28 @@ func CumulativeSubsidy(height uint64) uint64 {
 	return total
 }
 
+// MaxMoney is every coin the subsidy schedule will EVER mint: the cumulative
+// subsidy summed until the reward halves to zero. No account, no fee and no
+// payment can legitimately exceed it, which makes it the natural ceiling for
+// relay-policy sanity checks (see Mempool.Add): a fee above it can never be
+// paid by anyone, so a transaction carrying one is junk, and refusing it
+// up front is what keeps the pool's running per-sponsor totals far away from
+// uint64 overflow.
+//
+// It sums to 64 halvings, where BlockReward is zero by definition. (A height
+// of 2^64-1 would overflow CumulativeSubsidy's height+1 and never terminate.)
+var MaxMoney = CumulativeSubsidy(64 * HalvingInterval)
+
+// addSat adds two amounts, saturating at the uint64 maximum instead of
+// wrapping. A total that saturates is unaffordable by construction, which is
+// the safe answer for every affordability check that uses it.
+func addSat(a, b uint64) uint64 {
+	if a+b < a {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
 // blockBurned is the coin a block destroys: the mandatory per-byte base fee of
 // every non-coinbase transaction it carries. A header-only placeholder block
 // (a pruned body below a snapshot) burns nothing here — its burn is folded into

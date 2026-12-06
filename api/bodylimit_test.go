@@ -47,7 +47,6 @@ func TestWriteEndpointsRejectOversizedBodies(t *testing.T) {
 		{"/multisig/address", "pubkeys"},
 		{"/htlc/address", "hash"},
 		{"/vault/address", "hot"},
-		{"/wallet/hd", "mnemonic"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			got := postBody(t, srv.URL, tc.path, oversizedJSON(tc.field, overControl))

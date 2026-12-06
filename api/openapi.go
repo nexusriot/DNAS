@@ -26,7 +26,7 @@ import (
 // does not care about.
 const (
 	OpenAPIVersion = "3.1.0"
-	apiVersion     = "1.0.0"
+	apiVersion     = "1.1.0"
 )
 
 // schemaBuilder accumulates the named component schemas as it walks types, so a

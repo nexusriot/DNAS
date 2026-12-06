@@ -1,0 +1,61 @@
+name: Fuzz (nightly)
+
+# Every fuzz target in core and wallet, time-boxed. The ordinary `go test` run
+# only replays the seed corpus; this is the job that actually searches.
+#
+# Run by hand from the Actions tab with a different budget per target, e.g.
+# fuzztime=10m for a deeper pass before a release.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC daily (off the hour, when runners are busiest)
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Time budget per fuzz target (Go duration, e.g. 30s, 5m)"
+        required: false
+        default: "2m"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.pkg }})
+    runs-on: ubuntu-latest
+    # 12 core targets x the budget, plus seeding (the oracle targets mine blocks
+    # while building their corpus). Generous on purpose; the budget, not this,
+    # should be what bounds a run.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: [./core, ./wallet]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+
+      - name: fuzz
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '2m' }}
+        run: make fuzz FUZZPKGS=${{ matrix.pkg }} FUZZTIME="$FUZZTIME"
+
+      # A failing target writes the input that broke it to
+      # <pkg>/testdata/fuzz/<Target>/<hash>. Upload it so it can be committed
+      # alongside the fix, where `go test` replays it on every run from then on.
+      - name: upload crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers-${{ strategy.job-index }}
+          path: |
+            core/testdata/fuzz/
+            wallet/testdata/fuzz/
+          if-no-files-found: ignore

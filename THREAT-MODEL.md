@@ -66,8 +66,18 @@ DNAS is a learning project. Do not point it at the internet.
 | Gossip flooding memory | Bounded tables with eviction, per-group entry caps | — |
 | Peer resource abuse | Per-peer token bucket, ban scoring, per-message-type frame caps ([node/framecap.go](node/framecap.go)) — a frame's type (binary or JSON) is peeked and an oversized one refused before its body is allocated; encrypted frames are at most 1 MiB, so an unauthenticated connection cannot make the node allocate more per frame | — |
 | Expensive header requests | A `getheaders` locator is at most 128 hashes, each one lookup in the chain's hash index | — |
-| Stratum socket exhaustion | 1024 sessions overall, 64 per address; 30s to authorize, 10 min idle deadline | — |
-| A peer that stops reading | Every peer send has a 20s write deadline; a peer that misses it is disconnected | Without it one stalled socket froze relay node-wide |
+| Stratum socket exhaustion | 1024 sessions overall, 64 per address; 30s to authorize, 10 min idle deadline; subscribe required first, one authorize per session, submits rate-limited (5/s, burst 20); one shared job template per tip | — |
+| A peer that stops reading | Each peer has a bounded send queue drained by its own writer goroutine (20s write deadline); a peer whose queue fills is disconnected, and no relay loop waits on it | Before the queue, relay waited on each peer in turn, so one stalled socket delayed everyone after it |
+| Outbound slots held by dead addresses | Dials are `net.DialTimeout` (10s); a dial loop ends after 6 consecutive failures and frees its slot; gossip only feeds the addrman, and dials are chosen by `addrman.Select` | Before, gossiped unreachable addresses could hold every outbound slot forever |
+| A remote peer pointing this node at its own loopback / LAN services (SSRF through gossip) | A hello or gossiped address is recorded only if it reaches at least as widely as the peer that sent it: an internet peer cannot plant `127.0.0.1`, RFC 1918, ULA or link-local (e.g. `169.254.169.254`) addresses; unspecified, multicast and port-0 addresses are never taken | Before, any peer could make a public node repeatedly dial arbitrary ports on its own loopback or private network |
+| Claiming another node's address | `connectedTo` compares against the dialed address, or an inbound hello only when it names the connection's own IP | The remote IP is what the transport reports (a proxy's, behind one) |
+| Fake best height | Per-peer best height raised only by headers that validate including the expected difficulty, or blocks that connect; the max is over connected peers | — |
+| Cheap far-future orphans | The orphan pool admits only blocks a validated header names, with a per-peer cap | — |
+| A banned peer staying connected / ban-table growth | Reaching the threshold disconnects; scores decay, bans expire after 24h; the table and `bans.json` are capped (4096), IPv6 keyed by /64 | Bans are a speed bump against many keys or /64s |
+| Serving cost | A per-peer upload byte budget bounds what one peer can make the node send (`getblocks`, `getdata`, `gettx`, `getmempool`) | Bounds one peer, not many |
+| Light clients assigned block ranges | Peers advertise `blocks`/`client`; ranges go only to block servers | — |
+| Duplicate sessions | One session per identity, with a deterministic tie-break for simultaneous dials | — |
+| Withheld transactions | Every announcer is remembered; on timeout, `notfound` or disconnect the next is asked | — |
 | Censoring the next block by hash | A block's hash enters the seen-set only after it validates, so an empty or bogus body sent under the real block's hash no longer makes the node ignore the real one | — |
 | Address-book bloat | The peer book is capped (4096 entries, addresses ≤ 262 bytes) and `getpeers` answers a bounded sample | — |
 | Compact block with a self-declared easy target | A compact block is only reconstructed if it extends our tip with the expected `Bits`, and only the peer asked can complete it; anything else takes the full-block path | — |
@@ -76,19 +86,29 @@ DNAS is a learning project. Do not point it at the internet.
 | Replaying, reordering or reflecting frames | A key per direction and a counter nonce the reader requires in order | — |
 | Transport downgrade | The handshake carries a version byte; each side's byte is bound into its send key, so a rewritten one breaks the session | `MinTransportVersion` is raised when an old version must stop being spoken |
 | **Active MITM on the handshake** | Identity pinning: a configured peer written `<pubkey>@host:port` must prove that key or the dial is dropped ([node/pin.go](node/pin.go)); the light client's `-peers` take the same form | Only pinned dials are covered. An unpinned or inbound connection is still anonymous, and safety there rests on connecting to many peers |
-| Transaction origin linkage | Dandelion++ stem/fluff | Anonymity set is tiny on a small network |
+| Transaction origin linkage | Dandelion++ stem/fluff; stem-phase transactions are not served by `getmempool` (answered once per connection) or `gettx` | Anonymity set is tiny on a small network |
+| Forged webhook deliveries | Optional HMAC-SHA256 signature over `timestamp.body` (`X-DNAS-Signature`, `X-DNAS-Timestamp`) with a configurable secret | Off unless `-webhooksecret`/`DNAS_WEBHOOK_SECRET` is set; the receiver must verify and check freshness |
+| One dead webhook receiver stalling others | A queue and delivery goroutine per URL | — |
 | Hostile bootstrap | DNS seeds enter the `new` table with no special standing, subject to the same diversity cap; consulted only when short of peers | Configure more than one seed. A single seed *is* an eclipse vector |
 
 ### API and keys
 
 | Threat | Defence | Assumption |
 |---|---|---|
-| Unauthorised writes | Bearer token on mutating endpoints, constant-time compare | One shared token; no per-user auth |
+| Unauthorised writes | API binds to loopback by default; a non-loopback bind is refused without a token (unless `-insecure`); bearer token on mutating endpoints, constant-time compare | One shared token; no per-user auth. Loopback is not a user boundary: any local process can call a tokenless API |
+| A web page driving the API from the operator's browser (CSRF) | Writes must be `Content-Type: application/json` (415 otherwise) and a write whose `Origin` or `Sec-Fetch-Site` says it came from another site is refused (403) | A non-browser local process is not a browser and is not stopped by this |
+| DNS rebinding (a hostile name re-pointed at 127.0.0.1, so the browser treats the API as same-origin) | Every request's `Host` must be an IP literal, `localhost`, or a name in `-api-allowed-hosts` (403 otherwise) | `-api-allowed-hosts '*'` turns the check off |
+| Token or payment sniffed on the wire | `-tls-cert`/`-tls-key` serve HTTPS; the node warns when a public bind is plain HTTP | Certificate management is the operator's |
+| Seeds over HTTP | `POST /wallet/hd` is token-only (403 with no token) and deprecated; the TUI and GUI derive HD keys locally (`dnas wallet hd`, mnemonic on stdin) | A token-holding client can still send a mnemonic to the node; do not |
+| A retried payment paying twice | `Idempotency-Key` on `/send` and `/tx` replays the first answer for 24h | Keys are per node process: a restart forgets them (the nonce still prevents a double spend of the *same* signed tx) |
 | Request flooding | Cost-weighted per-IP token bucket (IPv6 keyed by /64, client map capped at 65536), 429 + `Retry-After`; `/events` capped at 256 streams node-wide and 8 per client; HTTP read/header/idle timeouts | Ignores `X-Forwarded-For` on purpose; needs a proxy-side limit behind a proxy |
 | Memory amplification | Paged reads; `http.MaxBytesReader` on every write endpoint (413) | — |
+| Draining a public faucet (`-faucetlisten`) | The public listener is a separate server with its own four-route table (`/`, `/faucet`, `/faucet/challenge`, `/info`), so nothing that spends or reads the wallet is reachable through it, and the wallet API stays on loopback behind its token. A payout must clear four limits ([node/faucet.go](node/faucet.go)): a per-recipient cooldown; a per-requester cooldown keyed by the IPv4 /24 or IPv6 /48, not the exact address; a hashcash proof of work bound to the recipient and to a single-use, HMAC-authenticated, 10-minute challenge from this process (20 bits by default on testnet); and a global hourly budget (600 DNAS by default on testnet). Plus the API's per-IP request limit, JSON-only writes and same-origin rule | Worthless coin by construction: the limits bound the rate of drain, they do not make it impossible. Someone with many /24s and spare CPU takes up to the hourly budget and makes everyone else wait for it; that is the designed failure. Challenges are remembered only in memory, so a restart lets a solution made in the last 10 minutes be spent once more. A refusal for cooldown or budget hands the challenge back (one payout per solution still holds) |
 | Disk amplification on an offloading node (`-offload`) | A cold body is one positioned read plus a decode behind a 64-entry cache, and a cold read is checked against the header's hash before it is served ([core/offload.go](core/offload.go)); reads, hits and failures are exported (`dnas_cold_*`) | Endpoints that walk many blocks (`/series`, a wide `/chainstats`, large `/chain` and `/cfilters` pages) read every cold block they cover and the limiter prices them by what was asked, not by whether it was cold, so a client within its rate limit can still make an offloading node do a lot of disk I/O. Run it behind a proxy limit if that matters |
 | A snapshot of the wrong height | `/snapshot/{h}` refuses (410) any height below the undo history a pruning or offloading node still holds, instead of rolling back through logs it no longer has | — |
-| Key theft at rest | PBKDF2 + AES-256-GCM when `DNAS_WALLET_PASSPHRASE` is set | **Unencrypted by default** |
+| Key theft at rest | New key files are **encrypted by default**: PBKDF2-HMAC-SHA256 × 600,000 + AES-256-GCM, passphrase from `DNAS_WALLET_PASSPHRASE` or an echo-off terminal prompt; with neither, the CLI refuses rather than writing plaintext. Key buffers are zeroed after use | PBKDF2 is not memory-hard (argon2id would need a non-stdlib dependency); a weak passphrase is still weak. Plaintext is an explicit opt-out (`DNAS_WALLET_PLAINTEXT`, `-plaintext-wallet`), and old plaintext files keep working unencrypted until re-encrypted |
+| A torn write losing a key or a signed draft | Key files, backups and every CLI state file (escrow, invoices, anchors, multisig, sponsor, watch lists) are written temp file + fsync + rename at `0600` | — |
+| A forged watch-only file | `spv wallet -key K export` signs the file; `import` verifies it and names the signer, and warns when a file is unsigned | The importer must check that the signer is who they expected |
 | Secrets in `ps` | Passphrase and API token come from the environment, never flags | Environment is readable by the same user |
 | Node identity leaking the operator's address | Identity is a separate key from the wallet (`-nodekey`, default `nodekey.json` beside the chain) | The daemon always uses one; only an embedded node given no identity falls back to the wallet key, with a warning |
 
@@ -113,7 +133,8 @@ DNAS is a learning project. Do not point it at the internet.
 Everything crossing these is hostile input until validated:
 
 1. **P2P frame → node.** Attacker-controlled. Validated by consensus rules.
-2. **HTTP request → node.** Possibly unauthenticated. Size-bounded, rate-limited.
+2. **HTTP request → node.** Possibly unauthenticated. Size-bounded, rate-limited;
+   Host-checked and cross-site writes refused, so a browser is not a way in.
 3. **DNS seed response → addrman.** Third-party controlled. Never dialed
    preferentially.
 4. **Chain store file → node.** Trusted-ish; a foreign or corrupt file is
@@ -183,7 +204,10 @@ unstated exclusion reads as a claim.
    someone trying, not by the person who wrote it. It is the first thing an
    outside reviewer should attack (§7).
 7. **One shared API token.** No per-user auth, no scopes, no revocation.
-8. **Wallets are unencrypted unless the operator opts in.**
+8. **Key encryption is PBKDF2, not a memory-hard KDF**, and pre-existing
+   plaintext wallets stay plaintext until the operator runs `dnas wallet
+   passphrase`. (Key files used to be unencrypted unless the operator opted in;
+   encryption is now the default.)
 9. **Mining shares are unauthenticated node-local accounting.** Fine between
    machines you control, and nothing more.
 10. **Fee sponsorship depends on an account the sender does not control.** A

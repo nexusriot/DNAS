@@ -9,14 +9,18 @@ on:
 permissions:
   contents: read
 
+# Every action is pinned to a full commit SHA (the tag is in the trailing
+# comment). A tag can be moved by whoever controls the action's repository; a
+# SHA cannot. Dependabot (.github/dependabot.yml) proposes the bumps.
+
 jobs:
   test:
     name: build · vet · fmt · race-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26" # matches the go directive in every module's go.mod
 
@@ -24,7 +28,7 @@ jobs:
         run: |
           # Every file must be formatted (node/integration_test.go used to be
           # exempt; it is gofmt-clean now, so nothing is).
-          unformatted=$(gofmt -l core node api cmd wallet)
+          unformatted=$(gofmt -l core node api cmd wallet e2e)
           tui_unformatted=$(cd tui && gofmt -l .)
           if [ -n "$unformatted$tui_unformatted" ]; then
             echo "These files need gofmt:"; echo "$unformatted"; echo "$tui_unformatted"
@@ -48,11 +52,96 @@ jobs:
       - name: test (every upgrade active)
         run: make test-upgrades
 
+  lint:
+    name: golangci-lint · govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # "1.26" resolves to the newest 1.26.x patch, which matters here:
+          # govulncheck reports standard-library advisories against the
+          # toolchain doing the scan, so an old patch release would fail for
+          # reasons that have nothing to do with this repository.
+          go-version: "1.26"
+
+      # Both tools run through `go run tool@version` at the versions pinned in
+      # the Makefile, so this job and a local `make lint` cannot disagree.
+      - name: golangci-lint (.golangci.yml)
+        run: make lint
+
+      - name: govulncheck
+        run: make vulncheck
+
+  bench:
+    name: benchmark regression check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+
+      # benchmarks/baseline.txt is recorded on a developer machine; a shared
+      # runner is noisier and usually slower, so the tripwire is loosened from
+      # the script's 2.5x default. That is still well under what the bug class
+      # it exists for costs — a term that grows with the ledger shows up as 10x
+      # and more, not 3x.
+      - name: bench-check
+        env:
+          THRESHOLD: "4"
+        run: make bench-check
+
+  reproducible:
+    name: reproducible build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # SOURCE_DATE_EPOCH is taken from the last commit
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+
+      - name: verify-reproducible
+        run: make verify-reproducible
+
+  gui:
+    name: GUI tests (PyQt6, offscreen)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The PyQt6 wheel bundles Qt itself but not the system libraries its
+      # platform plugins load; even the offscreen plugin needs EGL/GL,
+      # xkbcommon and fontconfig.
+      - name: Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+
+      - name: install PyQt6
+        run: python -m pip install -r gui/requirements-ci.txt
+
+      - name: unittest
+        working-directory: gui
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest -v test_dnas_gui
+
   e2e:
     name: end-to-end (containerized)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Runs the black-box suite exactly as `make e2e-docker` does locally: both
       # binaries are compiled inside the container from digest-pinned bases and
@@ -63,15 +152,15 @@ jobs:
 
   release:
     name: release artifacts
-    needs: [test, e2e]
+    needs: [test, lint, bench, reproducible, gui, e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history (the version itself comes from VERSION via scripts/version.sh)
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
 
@@ -82,7 +171,7 @@ jobs:
         run: make deb # dpkg-deb ships on ubuntu-latest
 
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dnas-${{ github.ref_name }}
           path: |

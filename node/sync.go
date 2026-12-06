@@ -1,7 +1,6 @@
 package node
 
 import (
-	"sync/atomic"
 	"time"
 
 	"github.com/nexusriot/DNAS/core"
@@ -39,37 +38,39 @@ const (
 type blockRequest struct {
 	from, to uint64
 	sent     time.Time
+	// stolen marks a range that has been re-asked of a second peer (one side
+	// of the pair is the original, the other the steal; see blocksched.go), so
+	// it is not stolen again.
+	stolen bool
 }
 
-// noteBestHeight records the highest block height any peer has told us about, so
-// the sync loop knows whether it is behind and how far. Announcements are only
-// hints — nothing is trusted until the blocks themselves validate — so a peer
-// exaggerating only costs it a request that times out.
-func (n *Node) noteBestHeight(h uint64) {
-	for {
-		cur := atomic.LoadInt64(&n.bestHeight)
-		if int64(h) <= cur {
-			return
-		}
-		if atomic.CompareAndSwapInt64(&n.bestHeight, cur, int64(h)) {
-			return
-		}
-	}
-}
-
-// bestKnownHeight is the highest height a peer has announced.
+// bestKnownHeight is the network's best height as far as this node can tell:
+// the maximum, over CONNECTED peers, of the height each has PROVEN (peer.best:
+// raised only by header batches that validate against our chain, including
+// the expected difficulty, or by blocks that connect).
+//
+// It used to be one node-wide high-water mark raised by any announcement — a
+// bare inv, or a block whose proof of work met the target it claimed for
+// itself, which costs nothing at the easiest target. One such message left the
+// node believing it was behind for the rest of its uptime: mempool
+// reconciliation never ran, /health reported blocks_behind forever, and the
+// sync loop re-sent getheaders every tick. Now a claim must be proven, and it
+// goes away with the peer that made it.
 func (n *Node) bestKnownHeight() uint64 {
-	h := atomic.LoadInt64(&n.bestHeight)
-	if h < 0 {
-		return 0
+	n.peersMu.Lock()
+	defer n.peersMu.Unlock()
+	var best uint64
+	for p := range n.peers {
+		if b := p.best.Load(); b > best {
+			best = b
+		}
 	}
-	return uint64(h)
+	return best
 }
 
-// BlocksBehind is how many blocks the best height any peer has announced is
-// ahead of our tip — 0 when we are caught up (or when nobody has told us about
-// anything higher). Announcements are hints, not proof, so this is a status
-// indicator and not a consensus input.
+// BlocksBehind is how many blocks the best height a connected peer has proven
+// is ahead of our tip — 0 when we are caught up (or when nobody has shown us
+// anything higher). It is a status indicator and not a consensus input.
 func (n *Node) BlocksBehind() uint64 {
 	tip := n.chain.Height()
 	if best := n.bestKnownHeight(); best > tip {
@@ -83,6 +84,40 @@ func (n *Node) trackRequest(p *peer, from, to uint64) {
 	n.syncMu.Lock()
 	defer n.syncMu.Unlock()
 	n.inflight[p] = &blockRequest{from: from, to: to, sent: time.Now()}
+	n.syncCtr.requests.Add(1)
+}
+
+// requestOutstanding reports whether p has a ranged block request in flight.
+func (n *Node) requestOutstanding(p *peer) bool {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	_, ok := n.inflight[p]
+	return ok
+}
+
+// matchRequest reports whether blocks answer the request outstanding with p
+// — the batch starts where the request started and stays inside it — and if
+// so clears it. Anything else is unsolicited: it neither frees the slot (which
+// would hide a peer that is stalling the range actually asked for) nor counts
+// as progress.
+func (n *Node) matchRequest(p *peer, blocks []core.Block) bool {
+	if len(blocks) == 0 {
+		return false
+	}
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	req, ok := n.inflight[p]
+	if !ok {
+		return false
+	}
+	first, last := blocks[0].Index, blocks[len(blocks)-1].Index
+	if first != req.from || last > req.to || last < first {
+		return false
+	}
+	delete(n.inflight, p)
+	delete(n.lacking, p)
+	n.noteDeliveryLocked(p, len(blocks), time.Since(req.sent))
+	return true
 }
 
 // clearRequest forgets any outstanding request to p (it answered, or it is gone).
@@ -155,8 +190,12 @@ func (n *Node) syncLoop() {
 // tests can drive it deterministically instead of waiting on the ticker.
 func (n *Node) syncTick() {
 	n.dropStalledPeers()
+	n.retireSatisfiedRequests()
 	n.requestMoreBlocks()
 	n.reconcileMempoolWithPeers()
+	n.retryTxRequests()
+	n.refreshFeeFilter()
+	n.pruneValidHeaders()
 }
 
 // reconcileMempoolWithPeers asks each peer, once per connection, for the
@@ -200,95 +239,114 @@ func (n *Node) dropStalledPeers() {
 	n.syncMu.Unlock()
 	for _, p := range stalled {
 		Warnf("peer dropped", "peer", short(p.id), "reason", "no answer to a block request", "after", blockRequestTimeout.String())
+		n.syncCtr.stalls.Add(1)
 		n.bans.add(p.id, banStalling)
-		_ = p.conn.Close() // the read loop's defer removes it from the peer set
+		p.close() // the read loop's defer removes it from the peer set
 	}
 }
 
-// requestMoreBlocks keeps catch-up moving. With nothing outstanding it restarts
-// the headers-first pipeline (a locator finds the fork point, and the headers are
-// proof-of-work-checked before any body is downloaded). With a request already in
-// flight and a long way still to go, it asks *other* peers for the windows beyond
-// it, so several ranges download at once.
-func (n *Node) requestMoreBlocks() {
-	tip := n.chain.Height()
-	best := n.bestKnownHeight()
-	if best <= tip {
-		return
-	}
-
-	n.syncMu.Lock()
-	busy := make(map[*peer]bool, len(n.inflight))
-	nextWindow := tip + 1
-	for p, req := range n.inflight {
-		busy[p] = true
-		if req.to >= nextWindow {
-			nextWindow = req.to + 1
-		}
-	}
-	slots := maxSyncPeers - len(n.inflight)
-	n.syncMu.Unlock()
-
-	if slots <= 0 {
-		return
-	}
-	idle := n.idlePeers(busy)
-	if len(idle) == 0 {
-		return
-	}
-	if nextWindow == tip+1 {
-		// Nothing outstanding: go through headers, so bodies are only fetched for a
-		// chain whose proof of work we have already checked.
-		idle[0].send(n.getHeadersMsg())
-		return
-	}
-	now := time.Now()
-	for _, p := range idle {
-		if slots <= 0 || nextWindow > best {
-			return
-		}
-		n.syncMu.Lock()
-		lacks := n.lacksLocked(p, nextWindow, now)
-		n.syncMu.Unlock()
-		if lacks {
-			continue // it just told us it has nothing here
-		}
-		to := nextWindow + uint64(maxBlocksBatch) - 1
-		if to > best {
-			to = best
-		}
-		p.send(Message{Type: MsgGetBlocks, From: nextWindow, To: to})
-		n.trackRequest(p, nextWindow, to)
-		nextWindow = to + 1
-		slots--
-	}
-}
-
-// idlePeers returns connected peers with no outstanding block request.
+// idlePeers returns connected peers with no outstanding block request that
+// can be asked for blocks at all. A light client (no CapServesBlocks) is never
+// one: assigning it a range only got it dropped and ban-scored for stalling on
+// something it never offered.
 func (n *Node) idlePeers(busy map[*peer]bool) []*peer {
 	n.peersMu.Lock()
 	defer n.peersMu.Unlock()
 	out := make([]*peer, 0, len(n.peers))
 	for p := range n.peers {
-		if !busy[p] {
+		if !busy[p] && p.servesBlocks() {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
+// difficultyAnchor is how many of our own headers are put beneath a peer's
+// batch when checking its difficulty: comfortably more than the retarget
+// window, so every header of the batch has a full window below it.
+const difficultyAnchor = 64
+
+// checkHeaderDifficulty checks that every header of a batch that links to our
+// chain carries the difficulty the chain REQUIRES at its height, not merely
+// one its own hash meets (core.ValidateHeaderChain checks only the latter, and
+// the easiest legal target costs a few thousand hashes).
+func (n *Node) checkHeaderDifficulty(headers []core.Header) error {
+	first := headers[0].Index
+	start := uint64(0)
+	if first > difficultyAnchor {
+		start = first - difficultyAnchor
+	}
+	run := n.chain.HeadersFrom(start, int(first-start))
+	if len(run) != int(first-start) {
+		return nil // our own history is not all here (cannot happen on a linked batch); AddBlock still checks
+	}
+	run = append(run, headers...)
+	_, err := core.ValidateHeaderRunDifficulty(run)
+	return err
+}
+
+// maxValidHeaders bounds the validated-header index (two full header batches
+// ahead of the tip is more than sync ever has outstanding).
+const maxValidHeaders = 2 * maxHeadersBatch
+
+// noteValidHeaders records the hashes of headers that passed onHeaders' checks
+// at heights above our tip, for the orphan pool to admit against.
+func (n *Node) noteValidHeaders(headers []core.Header) {
+	tip := n.chain.Height()
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	for _, h := range headers {
+		if h.Index <= tip {
+			continue
+		}
+		if _, ok := n.validHdrs[h.Index]; !ok && len(n.validHdrs) >= maxValidHeaders {
+			continue
+		}
+		n.validHdrs[h.Index] = h.Hash
+	}
+}
+
+// pruneValidHeaders drops validated headers our tip has passed.
+func (n *Node) pruneValidHeaders() {
+	tip := n.chain.Height()
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	for h := range n.validHdrs {
+		if h <= tip {
+			delete(n.validHdrs, h)
+		}
+	}
+}
+
 // bufferOrphan parks a block whose parent we do not have yet, so it can be
-// connected the moment the parent arrives instead of being fetched again. Only
-// blocks that are valid on their own terms are buffered, so the pool cannot be
-// filled with junk.
-func (n *Node) bufferOrphan(b core.Block) bool {
+// connected the moment the parent arrives instead of being fetched again.
+//
+// Only a block that a VALIDATED header names is buffered: onHeaders checked
+// that header's linkage to our chain, its proof of work and the difficulty the
+// chain requires at its height, and it is what the ranges we request are cut
+// from. So a buffered block is one we asked for, at a height we expect, with
+// real work behind it. Proof of work against a block's own claimed target is
+// not enough on its own — at the easiest target it is nearly free, which let a
+// peer fill the pool with far-future junk and push real out-of-order windows
+// out. Each peer may also hold at most maxOrphansPerPeer of the pool.
+func (n *Node) bufferOrphan(b core.Block, from *peer) bool {
 	if b.Index <= n.chain.Height() {
 		return false // not ahead of us; it is a fork, not an orphan
+	}
+	n.syncMu.Lock()
+	want, ok := n.validHdrs[b.Index]
+	n.syncMu.Unlock()
+	if !ok || want != b.Hash {
+		return false
 	}
 	if b.SelfValid() != nil {
 		return false
 	}
-	return n.orphans.add(b)
+	src := ""
+	if from != nil {
+		src = from.id
+	}
+	return n.orphans.addFrom(b, src)
 }
 
 // connectOrphans applies every buffered block that now descends from the tip,

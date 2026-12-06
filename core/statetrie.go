@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Incremental state commitment.
@@ -40,6 +41,9 @@ import (
 type stateCommitter struct {
 	store NodeStore
 	root  string
+	// rebuilds, when set, counts the times a commit missed the cache and fell
+	// back to the whole-ledger rebuild (Blockchain.TrieRebuilds).
+	rebuilds *atomic.Uint64
 }
 
 // rootAfter returns the state root for `state` given that `undo` lists every
@@ -50,11 +54,22 @@ type stateCommitter struct {
 // lets the store be a bounded cache rather than a second source of truth.
 func (c *stateCommitter) rootAfter(state StateDB, undo []undoEntry) string {
 	touched := touchedAddrs(undo)
-	t := NewTrie(c.store, c.root)
+	// A store that can be told which nodes went stale gets told: see
+	// nodeRetirer. Any other store is used as is.
+	store := c.store
+	var rec *recordingStore
+	if r, ok := c.store.(nodeRetirer); ok && r.Evicts() {
+		rec = &recordingStore{inner: c.store, lastRead: make(map[string]bool, len(touched)*32)}
+		store = rec
+	}
+	t := NewTrie(store, c.root)
+	deleted := false
 	for _, addr := range touched {
 		value := ""
 		if acc, ok := state.Lookup(addr); ok {
 			value = stateLeaf(addr, acc)
+		} else {
+			deleted = true
 		}
 		if _, err := t.Update(trieKeyFor(addr), value); err != nil {
 			// A missing node (an evicted or never-populated cache) is the only
@@ -69,12 +84,83 @@ func (c *stateCommitter) rootAfter(state StateDB, undo []undoEntry) string {
 			// that is simply wrong, which rejects a valid chain and diverges
 			// the node. The fallback is allowed to be slow; it is not allowed
 			// to lose the position.
+			if c.rebuilds != nil {
+				c.rebuilds.Add(1)
+			}
 			c.root = stateRootInto(c.store, state)
 			return c.root
 		}
 	}
+	if rec != nil && !deleted {
+		rec.retire()
+	}
 	c.root = t.Root()
 	return c.root
+}
+
+// nodeRetirer is a node store that can be told which nodes a commit made
+// obsolete, so it can drop those before anything still in use.
+type nodeRetirer interface {
+	Retire(hashes []string)
+	// Evicts reports whether the store ever drops nodes. One that does not
+	// (unbounded) gains nothing from being told, so the commit skips the work.
+	Evicts() bool
+}
+
+// recordingStore notes, for every node an incremental update touched, whether
+// the last thing done to it was a read or a write, so that afterwards the ones
+// the new root no longer uses can be retired.
+//
+// That is the information an LRU cache lacks. Without it, the old versions
+// written by recent blocks count as recently used, while the live nodes deep in
+// a large ledger, which no recent block happened to read, count as stale, so
+// they were evicted first. The next block that reached one missed and paid for
+// a full rebuild. Measured with the default 250k-node cache, a 10k-account
+// ledger touching 20 accounts per block fell back on 39% of blocks.
+//
+// An insert loads a node only to replace it: every node on the path is
+// rewritten under a new hash. So a node whose LAST access in the commit was a
+// read has been replaced, which covers both kinds of stale node: the old
+// versions of the path nodes, and the intermediate versions a block writes when
+// several of its accounts share path nodes (the second update reads, and
+// replaces, what the first wrote near the root). Everything the new root uses
+// was written last, including a leaf a split pushed down, which is saved again
+// under the same hash, and a path rewritten with an unchanged value.
+//
+// Deletes break that rule: a delete can read a node and keep it as it is (a
+// different key's leaf at the slot, the child collapse folds upward). A commit
+// that deletes retires nothing; its stale nodes age out by LRU as before.
+type recordingStore struct {
+	inner    NodeStore
+	lastRead map[string]bool // hash -> the last access was a read
+}
+
+func (r *recordingStore) GetNode(hash string) ([]byte, bool) {
+	data, ok := r.inner.GetNode(hash)
+	if ok {
+		r.lastRead[hash] = true
+	}
+	return data, ok
+}
+
+func (r *recordingStore) PutNode(hash string, data []byte) error {
+	r.lastRead[hash] = false
+	return r.inner.PutNode(hash, data)
+}
+
+// retire hands the store the nodes this commit replaced.
+func (r *recordingStore) retire() {
+	stale := make([]string, 0, len(r.lastRead)/2)
+	for h, read := range r.lastRead {
+		if read {
+			stale = append(stale, h)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	sort.Strings(stale) // deterministic eviction order
+	r.inner.(nodeRetirer).Retire(stale)
 }
 
 // commitCtx carries the incremental commitments a block's validation needs:
@@ -168,7 +254,7 @@ func touchedAddrs(undo []undoEntry) []string {
 // Callers hold bc.mu.
 func (bc *Blockchain) commitCtxAt(at int) *commitCtx {
 	return &commitCtx{
-		state:   &stateCommitter{store: bc.nodes, root: bc.blocks[at].StateRoot},
+		state:   &stateCommitter{store: bc.nodes, root: bc.blocks[at].StateRoot, rebuilds: &bc.trieRebuilds},
 		history: bc.historyUpTo(at),
 	}
 }
@@ -205,19 +291,26 @@ func (bc *Blockchain) rebuildHistoryTo(at int) *MMR {
 	return m
 }
 
-// boundedNodeStore is a node store with a cap on how many nodes it retains,
-// evicting least-recently-used entries past it.
+// boundedNodeStore is a node store with a cap on how many nodes it retains.
+// Past the cap it evicts nodes a commit RETIRED first, oldest retirement first
+// (see recordingStore), and least-recently-used nodes only when nothing retired
+// is left.
 //
 // The cap exists because the store accumulates every version of every node a
 // chain has ever had: without eviction it is a memory leak shaped like a
 // history. Eviction is safe precisely because the store is a cache (see the
 // file comment) — the cost of evicting a node that is still referenced is one
-// full rebuild, not a wrong root.
+// full rebuild, not a wrong root. Retired-first keeps that cost rare: the live
+// trie stays cached as long as it fits, and the history kept is the most recent
+// blocks', which is the part a reorg can reach back through. A ledger whose live
+// trie does not fit at all is what -triecache (a disk cache) is for.
 type boundedNodeStore struct {
-	mu    sync.Mutex
-	max   int
-	nodes map[string]*list.Element
-	order *list.List // front = most recently used
+	mu        sync.Mutex
+	max       int
+	nodes     map[string]*list.Element
+	order     *list.List               // front = most recently used
+	retired   *list.List               // of hashes; front = retired longest ago
+	retiredAt map[string]*list.Element // hash -> its element in retired
 }
 
 type storedNode struct {
@@ -226,15 +319,20 @@ type storedNode struct {
 }
 
 // DefaultTrieCacheNodes is how many trie nodes a chain retains by default.
-// A node is ~100 bytes, so this is a budget of roughly 25 MB — enough to hold
-// the live trie of a sizeable ledger plus the recent history a reorg can reach
-// back through.
+// A node is ~100 bytes, so this is a budget of roughly 25 MB. The live trie
+// takes about 2.4 nodes per account, so this holds it for a ledger of up to
+// ~100k accounts, with the room left over going to the most recent replaced
+// nodes, the history a reorg can reach back through. A bigger ledger wants
+// -triecache (see dnas_trie_rebuilds_total).
 const DefaultTrieCacheNodes = 250_000
 
 // NewBoundedNodeStore returns a node store retaining at most max nodes
 // (max <= 0 means unbounded).
 func NewBoundedNodeStore(max int) NodeStore {
-	return &boundedNodeStore{max: max, nodes: map[string]*list.Element{}, order: list.New()}
+	return &boundedNodeStore{
+		max: max, nodes: map[string]*list.Element{}, order: list.New(),
+		retired: list.New(), retiredAt: map[string]*list.Element{},
+	}
 }
 
 func (s *boundedNodeStore) GetNode(hash string) ([]byte, bool) {
@@ -253,17 +351,60 @@ func (s *boundedNodeStore) PutNode(hash string, data []byte) error {
 	defer s.mu.Unlock()
 	if el, ok := s.nodes[hash]; ok {
 		s.order.MoveToFront(el)
+		// Written again, so some trie (a reverted state, a rebuild) uses it:
+		// it is live, whatever an earlier commit said.
+		if r, ok := s.retiredAt[hash]; ok {
+			s.retired.Remove(r)
+			delete(s.retiredAt, hash)
+		}
 		return nil
 	}
 	s.nodes[hash] = s.order.PushFront(&storedNode{hash: hash, data: append([]byte(nil), data...)})
 	if s.max > 0 {
 		for s.order.Len() > s.max {
-			back := s.order.Back()
-			s.order.Remove(back)
-			delete(s.nodes, back.Value.(*storedNode).hash)
+			s.evictOne()
 		}
 	}
 	return nil
+}
+
+// evictOne drops the node retired longest ago, or, with none retired, the
+// least recently used one. Callers hold s.mu.
+func (s *boundedNodeStore) evictOne() {
+	for s.retired.Len() > 0 {
+		front := s.retired.Front()
+		hash := front.Value.(string)
+		s.retired.Remove(front)
+		delete(s.retiredAt, hash)
+		if el, ok := s.nodes[hash]; ok {
+			s.order.Remove(el)
+			delete(s.nodes, hash)
+			return
+		}
+	}
+	back := s.order.Back()
+	hash := back.Value.(*storedNode).hash
+	s.order.Remove(back)
+	delete(s.nodes, hash)
+}
+
+// Evicts reports whether the store has a cap (see nodeRetirer).
+func (s *boundedNodeStore) Evicts() bool { return s.max > 0 }
+
+// Retire marks nodes a commit made obsolete as the first to go. Unknown hashes
+// (already evicted) and nodes already retired are ignored.
+func (s *boundedNodeStore) Retire(hashes []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range hashes {
+		if _, ok := s.nodes[h]; !ok {
+			continue
+		}
+		if _, ok := s.retiredAt[h]; ok {
+			continue
+		}
+		s.retiredAt[h] = s.retired.PushBack(h)
+	}
 }
 
 // Len reports how many nodes are retained. Used by the tests and by /metrics.
@@ -272,6 +413,12 @@ func (s *boundedNodeStore) Len() int {
 	defer s.mu.Unlock()
 	return s.order.Len()
 }
+
+// TrieRebuilds reports how many block commits since start missed the trie
+// cache and rebuilt the state root from the whole ledger. A few after a restart
+// or a deep reorg are expected; a count that climbs with every block means the
+// live trie no longer fits the cache (see DefaultTrieCacheNodes, -triecache).
+func (bc *Blockchain) TrieRebuilds() uint64 { return bc.trieRebuilds.Load() }
 
 // TrieCacheSize reports how many trie nodes the chain currently retains, for
 // operators watching the memory the commitment cache is allowed to use.

@@ -16,8 +16,19 @@ Module `github.com/nexusriot/DNAS/wallet` — key management for DNAS.
   signature proves, which the caller must compare against the one it expected.
 - Encryption at rest: `SaveEncrypted` / `LoadEncrypted` / `LoadOrCreateEncrypted`
   derive a key from a passphrase with PBKDF2-HMAC-SHA256 and seal the seed with
-  AES-256-GCM. `Load` recognizes an encrypted file opened without a passphrase
-  and says so, rather than failing on a seed-length check.
+  AES-256-GCM. New files use `KDFIterations` (600,000 rounds, the OWASP figure
+  for PBKDF2-SHA256; it was 200,000); the count is stored in the file, so older
+  files still decrypt, and a count above 10M is refused rather than letting a
+  crafted file burn minutes of CPU. `Load` recognizes an encrypted file opened
+  without a passphrase and says so, rather than failing on a seed-length check.
+  `IsEncryptedFile(path)` reports whether a file is encrypted and at how many
+  rounds (the CLI uses it to decide whether to prompt), and
+  `ParseKeyFile(data, pass)` opens either kind from bytes (`dnas backup verify`).
+- Key hygiene: `Wallet.Wipe` / `HDWallet.Wipe` zero the private key (and seed)
+  once a caller is done with it; the save/load paths zero their seed, plaintext
+  and derived-key buffers. Best effort in a garbage-collected language — copies
+  the runtime made are out of reach — but it shortens how long a key sits in
+  memory and in a core dump.
 - **Encrypted blobs** (`blob.go`: `SaveEncryptedBlob`, `LoadEncryptedBlob`) — the
   same KDF and cipher for something that is not one key: a backup bundle of key
   files, identities and watch lists (`dnas backup`). Written `0600` through a
@@ -46,5 +57,7 @@ Module `github.com/nexusriot/DNAS/wallet` — key management for DNAS.
   while the offline cold key rescues the coin. The two keys must differ — one key
   in both roles is just a slower single-key account.
 
-Plaintext key files store only the 32-byte Ed25519 seed, `0600`. No dependencies
+Plaintext key files store only the 32-byte Ed25519 seed, `0600`. Whether a new
+file is written encrypted is the caller's decision; the `dnas` CLI encrypts by
+default. No dependencies
 on other DNAS modules.

@@ -2,7 +2,16 @@
 
 package e2e
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
 
 // The faucet exists only on regtest, which is also the only network every node
 // in this suite runs — so these are the tests that would silently pass on a
@@ -54,5 +63,64 @@ func TestFaucetCLIFundsAWallet(t *testing.T) {
 	n.generate(1)
 	if bal := n.balance(bob); bal == 0 {
 		t.Fatal("the CLI faucet did not fund the wallet")
+	}
+}
+
+// The hosted faucet: a public listener with proof of work, which serves only
+// the faucet, pays without the API token, and which the CLI can claim from by
+// solving the challenge itself.
+func TestFaucetPublicListenerWithProofOfWork(t *testing.T) {
+	faucetAddr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	n := startNode(t, nodeOpts{name: "faucetpub", extra: []string{
+		"-faucet", "-faucetpow", "14", "-faucetlisten", faucetAddr,
+	}})
+	fundNode(t, n)
+	base := "http://" + faucetAddr
+
+	var info map[string]any
+	waitFor(t, 10*time.Second, "faucet listener up", func() bool {
+		resp, err := httpGet(base + "/info")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&info) == nil
+	})
+	if info["pow_bits"] != float64(14) || info["enabled"] != true {
+		t.Fatalf("faucet /info = %v, want enabled with 14 bits", info)
+	}
+
+	// Without a solution: refused, and told why.
+	bob := newWallet(t, n.dir, "pub-bob.json")
+	data, _ := json.Marshal(map[string]string{"address": bob})
+	resp, err := http.Post(base+"/faucet", "application/json", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(raw), "proof of work") {
+		t.Fatalf("unsolved claim = %d %s, want 400 naming the proof of work", resp.StatusCode, raw)
+	}
+
+	// Nothing else is served there — in particular nothing that spends.
+	for _, path := range []string{"/send", "/wallet", "/peers", "/openapi.json"} {
+		resp, err := httpGet(base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Errorf("GET %s on the faucet listener = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	// The CLI fetches a challenge, grinds it, and claims.
+	out := runCLI(t, n.dir, "faucet", "-api", faucetAddr, "-address", bob)
+	mustContain(t, out, "solving the faucet's proof of work (14 bits)", "faucet cli pow")
+	mustContain(t, out, "faucet sent", "faucet cli pow")
+	n.generate(1)
+	if bal := n.balance(bob); bal == 0 {
+		t.Fatal("the proof-of-work claim never reached the recipient")
 	}
 }

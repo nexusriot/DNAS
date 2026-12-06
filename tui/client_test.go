@@ -114,32 +114,6 @@ func TestClientMultisigAddress(t *testing.T) {
 	}
 }
 
-func TestClientHDWallet(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/wallet/hd", func(w http.ResponseWriter, r *http.Request) {
-		var req map[string]any
-		body, _ := io.ReadAll(r.Body)
-		json.Unmarshal(body, &req)
-		if m, _ := req["mnemonic"].(string); m == "bad" {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprint(w, `{"error":"invalid mnemonic"}`)
-			return
-		}
-		fmt.Fprint(w, `{"mnemonic":"alpha bravo charlie","addresses":["dnas0","dnas1"]}`)
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	c := NewClient(srv.URL)
-
-	phrase, addrs, err := c.HDWallet("", 2)
-	if err != nil || phrase != "alpha bravo charlie" || len(addrs) != 2 || addrs[1] != "dnas1" {
-		t.Fatalf("HDWallet = %q %v err=%v", phrase, addrs, err)
-	}
-	if _, _, err := c.HDWallet("bad", 1); err == nil || err.Error() != "invalid mnemonic" {
-		t.Fatalf("HDWallet should surface the API error, got %v", err)
-	}
-}
-
 // VerifyTx delegates to the dnas binary, so the test drives a stand-in binary
 // and checks the delegation itself: the right subcommand, the right node, and
 // the binary's verdict surfaced verbatim.

@@ -84,12 +84,8 @@ class _Stub(BaseHTTPRequestHandler):
         elif self.path == "/vault/address":
             self._json({"address": "dnasvault", "unlock": req.get("unlock", 0)})
         elif self.path == "/wallet/hd":
-            if req.get("mnemonic") == "bad":
-                self._json({"error": "invalid mnemonic"}, 400)
-                return
-            phrase = req.get("mnemonic") or "alpha bravo charlie"
-            count = int(req.get("count", 5))
-            self._json({"mnemonic": phrase, "addresses": ["dnas%d" % i for i in range(count)]})
+            # The client must never send a mnemonic to the node any more.
+            raise AssertionError("the GUI posted a mnemonic to /wallet/hd")
         else:
             self._json({"error": "not found"}, 404)
 
@@ -129,6 +125,27 @@ def _serve():
     return srv
 
 
+def _fake_hd_bin():
+    """A stand-in `dnas` for `wallet hd`: reads the phrase from stdin (blank ->
+    a fixed "generated" one), fails on "bad", and records its argv so a test can
+    check the phrase never appeared there."""
+    import stat
+    import tempfile
+    d = tempfile.mkdtemp(prefix="dnas-gui-hd-")
+    path = os.path.join(d, "dnas")
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n"
+                "echo \"$@\" > %s/args\n"
+                "read -r m\n"
+                "if [ \"$m\" = bad ]; then echo '15:04:05 invalid mnemonic' >&2; exit 1; fi\n"
+                "[ -z \"$m\" ] && m='alpha bravo charlie'\n"
+                "echo \"mnemonic: $m\"\n"
+                "echo \"m/44'/9999'/0'/0'/0'\"\n"
+                "i=0; while [ $i -lt $4 ]; do echo \"  [$i] dnas$i\"; i=$((i+1)); done\n" % d)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+    return path
+
+
 class ApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -146,14 +163,19 @@ class ApiTest(unittest.TestCase):
             api.multisig_address(9, ["aa"])
 
     def test_hd_wallet(self):
-        api = dnas_gui.Api(self.base)
+        # Derivation is local: the stub node raises if /wallet/hd is ever hit.
+        fake = _fake_hd_bin()
+        api = dnas_gui.Api(self.base, fake)
         phrase, addrs = api.hd_wallet("", 3)
         self.assertEqual(phrase, "alpha bravo charlie")
         self.assertEqual(addrs, ["dnas0", "dnas1", "dnas2"])
         phrase2, _ = api.hd_wallet("my words", 2)  # restore echoes the mnemonic
         self.assertEqual(phrase2, "my words")
-        with self.assertRaises(RuntimeError):
+        with open(os.path.join(os.path.dirname(fake), "args")) as f:
+            self.assertNotIn("my words", f.read())  # stdin, never argv
+        with self.assertRaises(RuntimeError) as cm:
             api.hd_wallet("bad", 1)
+        self.assertEqual(str(cm.exception), "invalid mnemonic")
 
 
 class PureHelpersTest(unittest.TestCase):
@@ -282,7 +304,8 @@ class WidgetTest(unittest.TestCase):
         self.assertIn("give an address", w.node_result.text())
 
     def test_hd_button_reveals_phrase_and_addresses(self):
-        w = self._win()
+        w = dnas_gui.Main(self.base, _fake_hd_bin())
+        w._stop_poller()
         w.hd_mnemonic.setText("")  # blank -> generate
         w._hd()
         self.assertIn("alpha bravo charlie", w.hd_result.text())

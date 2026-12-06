@@ -38,6 +38,14 @@ const (
 	// diskFlushEvery is how many unflushed accounts justify rewriting the
 	// file. Below it the overlay is cheaper to keep than a full rewrite.
 	diskFlushEvery = 1024
+
+	// maxAccountRecordBytes bounds one account's encoded value. The length
+	// prefix is a uint32, so without a bound a single corrupt (or hostile)
+	// record forces a 4 GiB allocation on read. The real ceiling is far lower:
+	// an account is a balance, a nonce and its asset holdings, and 64 MiB is
+	// room for about a million distinct assets in one account. Flush refuses to
+	// write anything larger, so the bound is symmetric.
+	maxAccountRecordBytes = 64 << 20
 )
 
 // diskRec is one overlay entry. A tombstone marks a key the file still has
@@ -107,12 +115,26 @@ func readDiskBase(f *os.File) (*diskBase, error) {
 	if ver != diskStateVersion {
 		return nil, fmt.Errorf("account file: version %d, this build reads %d", ver, diskStateVersion)
 	}
-	return &diskBase{
+	base := &diskBase{
 		f:        f,
 		count:    binary.BigEndian.Uint64(hdr[12:20]),
 		dataOff:  int64(binary.BigEndian.Uint64(hdr[20:28])),
 		indexOff: int64(binary.BigEndian.Uint64(hdr[28:36])),
-	}, nil
+	}
+	// The layout is header | records | index of count 8-byte offsets. Check it
+	// against the real file size once here, so no later read can be sized by a
+	// header field that points outside the file.
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("account file: %w", err)
+	}
+	size := fi.Size()
+	if base.dataOff != diskStateHeader || base.indexOff < base.dataOff || base.indexOff > size ||
+		base.count > uint64(size-base.indexOff)/8 {
+		return nil, fmt.Errorf("account file: inconsistent layout (data %d, index %d, count %d, size %d)",
+			base.dataOff, base.indexOff, base.count, size)
+	}
+	return base, nil
 }
 
 func (s *diskState) dirtyCount() int { return len(s.dirty) }
@@ -360,6 +382,9 @@ func writeAccountRecord(w io.Writer, addr string, acc Account) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if len(val) > maxAccountRecordBytes {
+		return 0, fmt.Errorf("account %s encodes to %d bytes (max %d)", addr, len(val), maxAccountRecordBytes)
+	}
 	var hdr [6]byte
 	binary.BigEndian.PutUint16(hdr[:2], uint16(len(addr)))
 	binary.BigEndian.PutUint32(hdr[2:], uint32(len(val)))
@@ -443,6 +468,9 @@ func (b *diskBase) keyAt(i int) (string, error) {
 		return "", err
 	}
 	n := int(binary.BigEndian.Uint16(ln[:]))
+	if err := b.checkSpan(off+2, int64(n)); err != nil {
+		return "", fmt.Errorf("record %d key: %w", i, err)
+	}
 	buf := make([]byte, n)
 	if _, err := b.f.ReadAt(buf, off+2); err != nil {
 		return "", err
@@ -460,6 +488,9 @@ func (b *diskBase) recordAt(i int) (string, Account, error) {
 		return "", Account{}, err
 	}
 	kl := int(binary.BigEndian.Uint16(ln[:]))
+	if err := b.checkSpan(off+2, int64(kl)+4); err != nil {
+		return "", Account{}, fmt.Errorf("record %d key: %w", i, err)
+	}
 	key := make([]byte, kl)
 	if _, err := b.f.ReadAt(key, off+2); err != nil {
 		return "", Account{}, err
@@ -468,7 +499,16 @@ func (b *diskBase) recordAt(i int) (string, Account, error) {
 	if _, err := b.f.ReadAt(vl[:], off+2+int64(kl)); err != nil {
 		return "", Account{}, err
 	}
-	n := int(binary.BigEndian.Uint32(vl[:]))
+	n := int64(binary.BigEndian.Uint32(vl[:]))
+	// The length is read from the file, so it is checked before it sizes an
+	// allocation: against the per-record cap, and against the data region it
+	// must lie inside. A corrupt prefix is an error, not a 4 GiB make.
+	if n > maxAccountRecordBytes {
+		return "", Account{}, fmt.Errorf("record %d: value length %d exceeds the %d-byte cap", i, n, maxAccountRecordBytes)
+	}
+	if err := b.checkSpan(off+2+int64(kl)+4, n); err != nil {
+		return "", Account{}, fmt.Errorf("record %d value: %w", i, err)
+	}
 	val := make([]byte, n)
 	if _, err := b.f.ReadAt(val, off+2+int64(kl)+4); err != nil {
 		return "", Account{}, err
@@ -481,11 +521,28 @@ func (b *diskBase) recordAt(i int) (string, Account, error) {
 }
 
 func (b *diskBase) offsetAt(i int) (int64, error) {
+	if i < 0 || uint64(i) >= b.count {
+		return 0, fmt.Errorf("record %d out of range (count %d)", i, b.count)
+	}
 	var buf [8]byte
 	if _, err := b.f.ReadAt(buf[:], b.indexOff+int64(i)*8); err != nil {
 		return 0, err
 	}
-	return int64(binary.BigEndian.Uint64(buf[:])), nil
+	off := int64(binary.BigEndian.Uint64(buf[:]))
+	if off < b.dataOff || off >= b.indexOff {
+		return 0, fmt.Errorf("record %d offset %d outside the data region [%d, %d)", i, off, b.dataOff, b.indexOff)
+	}
+	return off, nil
+}
+
+// checkSpan reports whether n bytes at off lie inside the data region. Every
+// length in a record is read from the file, so each is checked before it is
+// trusted with an allocation or a read.
+func (b *diskBase) checkSpan(off, n int64) error {
+	if n < 0 || off < b.dataOff || off > b.indexOff || n > b.indexOff-off {
+		return fmt.Errorf("span of %d bytes at %d runs past the data region (ends at %d)", n, off, b.indexOff)
+	}
+	return nil
 }
 
 // cloneAccount copies an account, including its asset map, so a later mutation

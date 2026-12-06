@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,16 @@ const (
 	// Five minutes is late enough to be cheap and early enough that a peer coming
 	// back is noticed without a restart.
 	dialRetryMax = 5 * time.Minute
+
+	// dialTimeout bounds one outbound TCP connect.
+	dialTimeout = 10 * time.Second
+	// maxDialLoopFailures is how many CONSECUTIVE failed connects end a dial
+	// loop, freeing its outbound slot for an address that might work. The
+	// address stays in the addrman (unless it has failed often enough to be
+	// retired there), so peerLoop may choose it again later — but a dead
+	// address no longer holds a slot forever. Operator-configured peers are
+	// never retired from the addrman, so they come back on the next refill.
+	maxDialLoopFailures = 6
 	// minePollInterval is how often a paused miner re-checks the mining toggle.
 	minePollInterval = 200 * time.Millisecond
 	// acceptRetryDelay backs the accept loop off after a transient accept error,
@@ -91,6 +102,18 @@ type Config struct {
 	Faucet         bool
 	FaucetAmount   uint64
 	FaucetCooldown time.Duration
+	// FaucetPoW is the proof of work (leading zero bits) a faucet request must
+	// carry: 0 takes the network's default, FaucetPoWOff turns it off.
+	FaucetPoW int
+	// FaucetBudget caps faucet payouts per hour across all requesters, in base
+	// units: 0 takes the network's default, FaucetUnlimited removes the cap.
+	FaucetBudget uint64
+
+	// Seeds are static host:port addresses to fall back on for a first peer,
+	// consulted under the same rule as DNSSeeds (only when short of
+	// addresses). Empty means the network's built-in seeds, which are only
+	// used when the operator configured no Peers and no DNSSeeds either.
+	Seeds []string
 
 	// Identity is the node's NETWORK identity key: the Ed25519 key it proves
 	// itself with to peers (see identity.go). It must not be the wallet key — a
@@ -102,6 +125,9 @@ type Config struct {
 	// Webhooks are URLs the node POSTs every event to, for a service that wants
 	// to be called rather than hold an SSE connection open (see webhook.go).
 	Webhooks []string
+	// WebhookSecret, when set, HMAC-SHA256 signs every webhook delivery (see
+	// SignWebhook for the exact header scheme). Empty sends them unsigned.
+	WebhookSecret string
 
 	// SignalBits are the BIP9 version bits this node's miner sets in every block
 	// it produces (see core/versionbits.go). Setting a bit is a vote that this
@@ -131,49 +157,6 @@ type Config struct {
 	AuditEvery uint64
 }
 
-type peer struct {
-	conn         *secureConn
-	enc          *msgWriter
-	mu           sync.Mutex      // serializes writes to enc
-	addr         string          // peer's advertised address (from hello)
-	id           string          // peer's authenticated identity public key
-	ip           string          // remote IP, for ban scoring
-	version      int             // negotiated protocol version
-	caps         map[string]bool // advertised capabilities (e.g. Dandelion++)
-	lastResync   time.Time       // throttles re-sending our locator after non-linking headers
-	askedMempool bool            // we have requested this peer's pending transactions
-	inbound      bool            // they dialed us (rather than the other way round)
-	since        time.Time       // when the connection was established
-	// timeOffset is this peer's clock minus ours at handshake, in seconds. The
-	// median across peers drives network-adjusted time (see core/nettime.go).
-	timeOffset    int64
-	hasTimeOffset bool
-}
-
-// supports reports whether the peer advertised a capability.
-func (p *peer) supports(cap string) bool { return p.caps[cap] }
-
-// peerWriteTimeout bounds how long one message may take to reach a peer's
-// socket. send is called from relay paths that serve EVERY peer (block and tx
-// announcements, the miner, API submits); a peer that completes the handshake
-// and then stops reading would otherwise fill its TCP window and block those
-// paths forever, holding p.mu. A peer that cannot take a message in this long
-// is disconnected instead.
-var peerWriteTimeout = 20 * time.Second
-
-func (p *peer) send(m Message) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.conn != nil && p.conn.conn != nil {
-		_ = p.conn.conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
-	}
-	if err := p.enc.Encode(m); err != nil && p.conn != nil {
-		// A frame may be half-written: the stream is unusable. Closing it ends
-		// the peer's read loop, which removes the peer.
-		_ = p.conn.Close()
-	}
-}
-
 // Node is a running participant in the DNAS network.
 type Node struct {
 	cfg      Config
@@ -185,6 +168,10 @@ type Node struct {
 
 	peersMu sync.Mutex
 	peers   map[*peer]bool
+	// dupDials marks dialed addresses whose session was refused as a
+	// duplicate of one already held, so their dial loop stops (sync.Map:
+	// address -> struct{}).
+	dupDials sync.Map
 
 	inboundMu    sync.Mutex     // guards the inbound-connection counters below
 	inboundTotal int            // current inbound connections (loopback exempt)
@@ -230,11 +217,28 @@ type Node struct {
 	// Sync state (see sync.go): what ranged block requests are outstanding and to
 	// whom, and the highest height any peer has announced. Without this a peer that
 	// accepts a request and never answers stalls catch-up forever.
-	syncMu     sync.Mutex
-	inflight   map[*peer]*blockRequest
-	lacking    map[*peer]lackMark // peers that said they lack a range (sync.go)
-	forkAsm    *forkAssembly      // a fork suffix still being downloaded (forksync.go)
-	bestHeight int64              // atomic
+	syncMu   sync.Mutex
+	inflight map[*peer]*blockRequest
+	lacking  map[*peer]lackMark // peers that said they lack a range (sync.go)
+	forkAsm  *forkAssembly      // a fork suffix still being downloaded (forksync.go)
+	// validHdrs maps heights above our tip to the hash of a header at that
+	// height which passed linkage, proof-of-work and expected-difficulty checks
+	// (onHeaders). It is what the orphan pool admits against: a block is only
+	// buffered when a validated header names it (see bufferOrphan).
+	validHdrs map[uint64]string
+	// dlScores is each peer's block-download record, and syncCtr the
+	// scheduler's counters (blocksched.go).
+	dlScores map[*peer]*dlScore
+	syncCtr  syncCounters
+	// simBodyDelay makes this node a slow (>0, nanoseconds) or stalling (<0)
+	// server of block ranges. It exists for the adversarial soak test and is
+	// unexported, so nothing outside this package can set it.
+	simBodyDelay atomic.Int64
+
+	// totals accumulates the traffic counters of disconnected peers (peer.go).
+	totals p2pTotals
+	// lastFeeFilter is the relay-fee floor last announced to peers (feefilter).
+	lastFeeFilter atomic.Uint64
 
 	mining atomic.Bool // whether the miner is currently active (toggle at runtime)
 	tipGen int64       // atomic; bumped whenever the tip changes to interrupt mining
@@ -313,6 +317,8 @@ func New(cfg Config, chain *core.Blockchain, mp *core.Mempool, w *wallet.Wallet)
 		orphans:      newOrphanPool(orphanPoolCapacity, orphanPoolBytes),
 		inflight:     map[*peer]*blockRequest{},
 		lacking:      map[*peer]lackMark{},
+		validHdrs:    map[uint64]string{},
+		dlScores:     map[*peer]*dlScore{},
 		quit:         make(chan struct{}),
 	}
 	// Bind the mempool to the chain so admission can check what a sender has
@@ -321,10 +327,13 @@ func New(cfg Config, chain *core.Blockchain, mp *core.Mempool, w *wallet.Wallet)
 	// validation cache means a transaction's signatures are verified once, on
 	// admission, rather than again when the block carrying it is applied.
 	mp.UseAccounts(chain).UseValidationCache(chain.ValidationCache())
-	n.dialFn = func(addr string) (net.Conn, error) { return net.Dial("tcp", addr) }
+	// A bounded dial: net.Dial has no deadline of its own, so an address that
+	// black-holes SYNs used to hold a dial loop (and its outbound slot) for as
+	// long as the OS cared to retry.
+	n.dialFn = func(addr string) (net.Conn, error) { return net.DialTimeout("tcp", addr, dialTimeout) }
 	n.dialBase = dialRetryInterval
 	n.webhooks = newWebhookSender(cfg.Webhooks, n.quit,
-		core.NetworkName, func() uint64 { return n.chain.Height() })
+		core.NetworkName, func() uint64 { return n.chain.Height() }).withSecret(cfg.WebhookSecret)
 	n.listenFn = func(addr string) (net.Listener, error) { return net.Listen("tcp", addr) }
 	n.mining.Store(cfg.Mine)
 	return n
@@ -398,6 +407,11 @@ func (n *Node) Start() {
 	// network never depends on a seed being up.
 	if added := n.bootstrapFromDNSSeeds(); added > 0 {
 		Infof("bootstrapped from DNS seeds", "addresses", added)
+	}
+	// Static seeds are the fallback for when DNS gave nothing (no seeds, or
+	// none resolving): the same no-special-standing treatment, same threshold.
+	if added := n.bootstrapFromStaticSeeds(); added > 0 {
+		Infof("bootstrapped from static seeds", "addresses", added)
 	}
 	n.fillOutbound()
 	go n.peerLoop()     // keeps the outbound set full and diverse as peers come and go
@@ -522,12 +536,16 @@ func (n *Node) PeerAddrs() []string {
 	return out
 }
 
-// connectedTo reports whether we already have a peer advertising addr.
+// connectedTo reports whether we already have a connection to addr. It
+// compares against the address each connection is KNOWN to be (peer.verified:
+// the address we dialed, or an inbound peer's hello only when it matches the
+// connection's own IP) — never the self-claimed hello address, which would let
+// an inbound peer claim a seed's address and stop us from dialing the seed.
 func (n *Node) connectedTo(addr string) bool {
 	n.peersMu.Lock()
 	defer n.peersMu.Unlock()
 	for p := range n.peers {
-		if p.addr == addr {
+		if p.verified == addr {
 			return true
 		}
 	}
@@ -648,38 +666,25 @@ func (n *Node) releaseInbound(ip string) {
 	}
 }
 
-// maybeDial starts a dial loop to addr if we are not already connected to it
-// and the peerbook approves (new, not self, under the outbound cap). Skipping
-// addresses we already have a connection to avoids redundant mutual dials.
-func (n *Node) maybeDial(addr string) {
-	if addr == "" || addr == n.cfg.AdvertiseAddr || n.connectedTo(addr) {
-		return
-	}
-	// Every address a peer gossips passes through here, so this is where the
-	// outbound eclipse defence has to live: the addrman refuses a reservation
-	// once this address's network group already holds its share of the outbound
-	// set (see addrman.go). The peerbook still owns the total cap.
-	if !n.addrs.Reserve(addr) {
-		return
-	}
-	if !n.book.shouldDial(addr) {
-		n.addrs.Release(addr)
-		return
-	}
-	go n.dialLoop(addr)
-}
-
 func (n *Node) dialLoop(addr string) {
 	// The slot is held for as long as this loop lives, so a peer that keeps
 	// reconnecting keeps its group's share rather than freeing it between
-	// attempts and letting another group take it.
+	// attempts and letting another group take it. When the loop ends — the
+	// node stops, the address is us, or it has failed too often — both the
+	// addrman reservation and the peerbook's outbound slot are handed back.
 	defer n.addrs.Release(addr)
+	defer n.book.release(addr)
 	base := n.dialBase
 	if base <= 0 {
 		base = dialRetryInterval
 	}
 	delay := base
+	failures := 0
 	for !n.stopped() {
+		if failures >= maxDialLoopFailures {
+			Infof("stopped dialing an unreachable address", "addr", addr, "failures", failures)
+			return
+		}
 		n.addrs.Attempt(addr)
 		if conn, err := n.dialFn(addr); err == nil {
 			// A session that was ESTABLISHED resets the backoff: this peer is real
@@ -692,15 +697,28 @@ func (n *Node) dialLoop(addr string) {
 			// no longer matched made this node redo a full handshake (and make
 			// the peer sign for it) every few seconds, forever. Not counted as a
 			// failure, though: the address is reachable, just not acceptable.
+			failures = 0
 			if n.handleConn(conn, false, addr) { // outbound; blocks until the connection drops
 				delay = base
 			} else {
+				if _, dup := n.dupDials.LoadAndDelete(addr); dup {
+					// Refused as a duplicate of a session we already hold with
+					// the same identity (two nodes that dialed each other).
+					// Keeping this loop would pin an outbound slot to a peer
+					// that is connected anyway, re-handshaking every few
+					// minutes; the refill loop dials it again if that session
+					// ever drops.
+					Debugf("stopped dialing an already-connected peer", "addr", addr)
+					return
+				}
 				delay = nextDialDelay(delay, base)
 			}
 		} else {
 			// A dial that never connected is evidence against the address; enough
-			// of them and the addrman retires it rather than retrying forever.
+			// of them and the addrman retires it rather than retrying forever,
+			// and this loop gives its slot back.
 			n.addrs.Failed(addr)
+			failures++
 			delay = nextDialDelay(delay, base)
 		}
 		// A dial that turned out to reach ourselves is not retried: the peerbook
@@ -736,7 +754,8 @@ func nextDialDelay(d, base time.Duration) time.Duration {
 // that answered only to be refused.
 func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (established bool) {
 	ip := remoteIP(rawConn)
-	if n.bans.banned(ip) {
+	ipKey := banKeyForIP(ip)
+	if n.bans.banned(ipKey) {
 		_ = rawConn.Close()
 		return
 	}
@@ -750,15 +769,18 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 	sc, sid, err := secureHandshake(rawConn, n.psk)
 	if err != nil {
 		Warnf("peer rejected", "ip", ip, "reason", "handshake failed", "err", err)
-		if bannableIP(ip) && n.bans.add(ip, banHandshake) {
+		if bannableIP(ip) && n.bans.add(ipKey, banHandshake) {
 			Warnf("peer banned", "ip", ip, "reason", "repeated handshake failures")
 		}
 		_ = rawConn.Close()
 		return
 	}
 
-	p := &peer{conn: sc, enc: newMsgWriter(sc), ip: ip, inbound: inbound, since: time.Now()}
-	dec := newMsgReader(sc)
+	p := &peer{conn: sc, ip: ip, inbound: inbound, since: time.Now(), dialed: dialed,
+		remote: rawConn.RemoteAddr().String(), upload: newByteBudget(uploadBytesPerSec, uploadBurstBytes)}
+	p.verified = verifiedAddr(p, "")
+	p.enc = newMsgWriter(countingWriter{w: sc, n: &p.stats.bytesOut})
+	dec := newMsgReader(countingReader{r: sc, n: &p.stats.bytesIn})
 
 	// Authenticated identity exchange: each side proves it holds its identity
 	// key by signing the session id, binding the identity to this session.
@@ -772,7 +794,7 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 	if idm.Type != MsgIdentity || !wallet.Verify(idm.PubKey, idm.Sig, sid) {
 		Warnf("peer rejected", "ip", ip, "reason", "identity authentication failed")
 		if bannableIP(ip) {
-			n.bans.add(ip, banHandshake)
+			n.bans.add(ipKey, banHandshake)
 		}
 		_ = sc.Close()
 		return
@@ -845,7 +867,10 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 		p.timeOffset = vm.Time - time.Now().Unix()
 		p.hasTimeOffset = true
 	}
-	p.version = vm.Version
+	// Highest common version: each side speaks the lower of the two, so a
+	// newer node talks to an older one in the older one's terms, and the
+	// newer additions stay off that connection entirely.
+	p.version = min(vm.Version, ProtocolVersion)
 	p.caps = make(map[string]bool, len(vm.Caps))
 	for _, c := range vm.Caps {
 		p.caps[c] = true
@@ -858,7 +883,21 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 	p.enc.useBinary(p.version)
 	p.mu.Unlock()
 
-	n.addPeer(p)
+	// One session per identity. A second connection from an identity already
+	// connected is refused (or, by the tie-break in admitPeer, replaces the
+	// first) — otherwise one peer could hold several slots, and two nodes that
+	// dial each other would keep two sessions forever.
+	p.startWriter()
+	if !n.admitPeer(p) {
+		p.close()
+		if !inbound && dialed != "" {
+			// The identity behind this address is already connected over the
+			// canonical session: tell the dial loop so it gives its outbound
+			// slot back instead of re-dialing a peer it already has.
+			n.dupDials.Store(dialed, struct{}{})
+		}
+		return
+	}
 	defer n.removePeer(p)
 	established = true
 	// A completed handshake is the only evidence that an address is a real node,
@@ -879,7 +918,16 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 	// (a block locator lets the peer find our fork point cheaply).
 	p.send(Message{Type: MsgHello, Addr: n.cfg.AdvertiseAddr})
 	p.send(Message{Type: MsgGetPeers})
-	p.send(n.getHeadersMsg())
+	// Only a peer that serves blocks is asked for headers it would then be
+	// asked to back with bodies; a light client is not.
+	if p.servesBlocks() {
+		p.send(n.getHeadersMsg())
+	}
+	if p.atLeast(protoV3) {
+		if fr := n.mempool.MinFee(); fr > 0 {
+			p.send(Message{Type: MsgFeeFilter, FeeRate: fr})
+		}
+	}
 
 	limiter := newRateLimiter(msgRatePerSec, msgRateBurst)
 	for {
@@ -892,8 +940,50 @@ func (n *Node) handleConn(rawConn net.Conn, inbound bool, dialed string) (establ
 			Warnf("peer dropped", "ip", ip, "reason", "inbound message rate exceeded")
 			return
 		}
+		p.stats.noteIn(m.Type)
 		n.handleMessage(p, m)
 	}
+}
+
+// admitPeer registers p, enforcing one session per identity. When the
+// identity is already connected, the tie-break is deterministic so both ends
+// agree on which connection survives: the one DIALED BY the side with the
+// lower identity key. Two nodes that dial each other at once therefore keep
+// exactly one connection rather than each refusing the other's and keeping
+// none. A same-direction duplicate (a reconnect racing a dying session) is
+// refused; the old one times out on its own.
+func (n *Node) admitPeer(p *peer) bool {
+	self := n.identity.PublicKeyHex()
+	n.peersMu.Lock()
+	var old *peer
+	for q := range n.peers {
+		if q.id == p.id {
+			old = q
+			break
+		}
+	}
+	if old == nil {
+		n.peers[p] = true
+		n.peersMu.Unlock()
+		return true
+	}
+	// The canonical connection is the one the lower identity dialed.
+	weDialCanonical := self < p.id
+	newIsCanonical := p.inbound != weDialCanonical
+	oldIsCanonical := old.inbound != weDialCanonical
+	if newIsCanonical && !oldIsCanonical {
+		delete(n.peers, old)
+		n.peers[p] = true
+		n.peersMu.Unlock()
+		old.close() // its read loop's removePeer finds it already gone
+		return true
+	}
+	n.peersMu.Unlock()
+	n.totals.mu.Lock()
+	n.totals.dupSessions++
+	n.totals.mu.Unlock()
+	Debugf("duplicate session refused", "peer", short(p.id), "inbound", p.inbound)
+	return false
 }
 
 // pingLoop sends a keepalive ping to p at a fixed interval until the connection
@@ -906,38 +996,45 @@ func (n *Node) pingLoop(p *peer, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-t.C:
-			p.send(Message{Type: MsgPing})
+			n.ping(p)
 		}
 	}
+}
+
+// ping sends a keepalive. A version-3 peer gets a nonce, echoed in its pong,
+// which is what turns the keepalive into a round-trip-time measurement.
+func (n *Node) ping(p *peer) {
+	if !p.atLeast(protoV3) {
+		p.send(Message{Type: MsgPing})
+		return
+	}
+	nonce := rand.Uint64() | 1 // never 0, which means "no nonce"
+	p.stats.pinged(nonce, time.Now())
+	p.send(Message{Type: MsgPing, Nonce: nonce})
 }
 
 func (n *Node) handleMessage(p *peer, m Message) {
 	switch m.Type {
 	case MsgHello:
-		// p.addr is read under peersMu (connectedTo, PeerAddrs), so guard the write.
+		// p.addr/p.verified are read under peersMu (connectedTo, PeerAddrs), so
+		// guard the write. The hello address is the peer's CLAIM: it is shown and
+		// gossiped, but becomes the verified address only when it names the IP
+		// the connection actually came from (see verifiedAddr).
 		n.peersMu.Lock()
 		p.addr = m.Addr
+		p.verified = verifiedAddr(p, m.Addr)
 		n.peersMu.Unlock()
-		n.book.note(m.Addr)
-		n.addrs.Add(m.Addr, "hello")
+		// A light client does not listen; its "address" is not one to gossip.
+		if !p.supports(CapClient) && acceptablePeerAddr(m.Addr, p.ip) {
+			n.book.note(m.Addr)
+			n.addrs.Add(m.Addr, "hello")
+		}
 
 	case MsgGetPeers:
-		// A bounded sample, not the whole book: a tiny request must not buy a
-		// reply the size of everything this node has ever heard of.
-		p.send(Message{Type: MsgPeers, Peers: append(n.book.sample(maxGossipPeers-1), n.cfg.AdvertiseAddr)})
+		n.onGetPeers(p)
 
 	case MsgPeers:
-		if len(m.Peers) > maxGossipPeers {
-			m.Peers = m.Peers[:maxGossipPeers]
-		}
-		for _, addr := range m.Peers {
-			n.book.note(addr)
-			// Gossip is attacker-controlled, so it only ever ADDS to the `new`
-			// table; whether any of it is dialed is the addrman's decision, under
-			// the per-group cap.
-			n.addrs.Add(addr, p.addr)
-			n.maybeDial(addr)
-		}
+		n.onPeers(p, m)
 
 	case MsgTx:
 		if m.Tx == nil {
@@ -955,6 +1052,9 @@ func (n *Node) handleMessage(p *peer, m Message) {
 			return
 		}
 		if added, err := n.mempool.Add(*m.Tx); err != nil || !added {
+			if err != nil {
+				n.reject(p, MsgTx, h, err)
+			}
 			return
 		}
 		n.onNewTx() // wake an idle miner
@@ -962,8 +1062,16 @@ func (n *Node) handleMessage(p *peer, m Message) {
 		n.publishTx(*m.Tx)
 
 	case MsgGetMempool:
+		// Once per connection: the pool is a snapshot, and answering every
+		// request would let one peer turn a tiny message into repeated full
+		// batches (and poll the pool for what arrives in it).
+		if p.servedMempool.Swap(true) {
+			return
+		}
 		if txs := n.mempoolBatch(); len(txs) > 0 {
-			p.send(Message{Type: MsgMempool, Txs: txs})
+			if n.chargeUpload(p, txsBytes(txs)) {
+				p.send(Message{Type: MsgMempool, Txs: txs})
+			}
 		}
 
 	case MsgMempool:
@@ -980,18 +1088,19 @@ func (n *Node) handleMessage(p *peer, m Message) {
 
 	// block propagation: announce a hash, pull the body we lack
 	case MsgInv:
-		n.noteBestHeight(m.Index)
+		// An announcement is a hint and nothing more: it does NOT raise this
+		// peer's best height. Only headers that validate (onHeaders) or a block
+		// that connects (onBlockReceived) do, so a peer cannot claim a height it
+		// has not proven and leave the node believing it is behind forever.
 		switch {
 		case m.Index == n.chain.Height()+1:
-			p.send(Message{Type: MsgGetData, Index: m.Index})
+			p.send(Message{Type: MsgGetData, Index: m.Index, Hash: m.Hash})
 		case m.Index > n.chain.Height()+1:
 			p.send(n.getHeadersMsg())
 		}
 
 	case MsgGetData:
-		if b, ok := n.chain.BlockAt(m.Index); ok {
-			p.send(Message{Type: MsgBlock, Block: &b})
-		}
+		n.onGetData(p, m)
 
 	case MsgBlock:
 		if m.Block == nil {
@@ -1025,11 +1134,23 @@ func (n *Node) handleMessage(p *peer, m Message) {
 		n.onHeaders(p, m.Headers)
 
 	case MsgGetBlocks:
+		if d := n.simBodyDelay.Load(); d != 0 {
+			// Adversary simulation only (soak_test.go): never set outside tests.
+			if d < 0 {
+				return // a stalling peer: never answers
+			}
+			go func(m Message) {
+				time.Sleep(time.Duration(d))
+				p.send(Message{Type: MsgBlocks, From: m.From, Blocks: n.budgetBlocks(p, n.chain.BlocksRange(m.From, m.To, maxBlocksBatch))})
+			}(m)
+			return
+		}
 		// Always answered, like getheaders. An empty batch naming where it
 		// starts says "I do not have that"; silence used to say nothing, so the
 		// asker waited out a timeout — and a syncing node then dropped and
-		// ban-scored an honest peer for being behind.
-		p.send(Message{Type: MsgBlocks, From: m.From, Blocks: n.chain.BlocksRange(m.From, m.To, maxBlocksBatch)})
+		// ban-scored an honest peer for being behind. The batch is cut short
+		// when the peer's upload budget runs out (see byteBudget).
+		p.send(Message{Type: MsgBlocks, From: m.From, Blocks: n.budgetBlocks(p, n.chain.BlocksRange(m.From, m.To, maxBlocksBatch))})
 
 	case MsgBlocks:
 		if len(m.Blocks) == 0 {
@@ -1053,10 +1174,29 @@ func (n *Node) handleMessage(p *peer, m Message) {
 		n.onCFHeaders(p, m)
 
 	case MsgPing:
-		p.send(Message{Type: MsgPong})
+		// The nonce is echoed so the pinger can time the round trip; an older
+		// peer sends none and gets none back.
+		p.send(Message{Type: MsgPong, Nonce: m.Nonce})
 
 	case MsgPong:
-		// Liveness only: receiving anything already reset the read deadline.
+		// Liveness: receiving anything already reset the read deadline. A
+		// matching nonce also completes an RTT sample.
+		p.stats.ponged(m.Nonce, time.Now())
+
+	case MsgNotFound:
+		n.onNotFound(p, m)
+
+	case MsgReject:
+		n.totals.mu.Lock()
+		n.totals.rejectsIn++
+		n.totals.mu.Unlock()
+		Debugf("peer rejected our message", "peer", short(p.id), "of", m.Of, "hash", short(m.Hash), "reason", m.Reason)
+
+	case MsgSendHeaders:
+		p.sendHeaders.Store(true)
+
+	case MsgFeeFilter:
+		p.feeFilter.Store(m.FeeRate)
 	}
 }
 
@@ -1077,18 +1217,59 @@ func (n *Node) onHeaders(p *peer, headers []core.Header) {
 		}
 		return
 	}
+	if len(headers) > maxHeadersBatch {
+		headers = headers[:maxHeadersBatch]
+	}
 	if err := core.ValidateHeaderChain(headers, parent.Hash, parent.Index); err != nil {
-		if n.bans.add(p.id, banBadHeaders) {
-			Warnf("peer banned", "peer", short(p.id), "err", err)
-		}
+		n.misbehaving(p, banBadHeaders, "invalid header chain: "+err.Error())
 		return
 	}
-	from, to := headers[0].Index, headers[len(headers)-1].Index
-	n.noteBestHeight(to)
-	p.send(Message{Type: MsgGetBlocks, From: from, To: to})
-	// Remember what we asked for: if the bodies never arrive, the sync loop gives
-	// up on this peer rather than waiting forever (see sync.go).
-	n.trackRequest(p, from, to)
+	// Proof of work against a header's OWN claimed target is nearly free at
+	// the easiest target, so the batch must also carry the difficulty the
+	// chain requires at each height. Only then does it say anything about the
+	// peer's chain, and only then may it raise the peer's best height.
+	if err := n.checkHeaderDifficulty(headers); err != nil {
+		n.misbehaving(p, banBadHeaders, "header difficulty: "+err.Error())
+		return
+	}
+	to := headers[len(headers)-1].Index
+	p.noteBest(to)
+	n.noteValidHeaders(headers)
+	if !p.servesBlocks() {
+		return // a client vouches for headers; it holds no bodies to ask for
+	}
+	// Headers we already hold (the locator overlaps our chain) need no bodies.
+	from := headers[0].Index
+	for _, h := range headers {
+		ours, ok := n.chain.HeaderAt(h.Index)
+		if !ok || ours.Hash != h.Hash {
+			break
+		}
+		from = h.Index + 1
+	}
+	if from > to {
+		return // nothing new in this batch
+	}
+	if from <= n.chain.Height() {
+		// A fork: its suffix is downloaded from the peer that showed it to us,
+		// and assembled across ranges (forksync.go), not spread over the
+		// scheduler, which only fills heights above our tip.
+		if n.requestOutstanding(p) {
+			return
+		}
+		end := from + uint64(maxBlocksBatch) - 1
+		if end > to {
+			end = to
+		}
+		p.send(Message{Type: MsgGetBlocks, From: from, To: end})
+		// Remember what we asked for: if the bodies never arrive, the sync loop
+		// gives up on this peer rather than waiting forever (see sync.go).
+		n.trackRequest(p, from, end)
+		return
+	}
+	// An extension: hand the windows out now, sized to and spread over the
+	// peers best placed to serve them, rather than waiting for the next tick.
+	n.requestMoreBlocks()
 }
 
 // onBlocks applies a downloaded batch of block bodies. A batch that extends our
@@ -1097,12 +1278,18 @@ func (n *Node) onHeaders(p *peer, headers []core.Header) {
 // longer than one batch is continued by range (see forksync.go) — nothing here
 // ever asks for a whole chain.
 func (n *Node) onBlocks(p *peer, blocks []core.Block) {
-	n.clearRequest(p) // it answered; the slot is free for the next range
 	if len(blocks) == 0 {
 		return
 	}
-	n.noteBestHeight(blocks[len(blocks)-1].Index)
-	first := blocks[0].Index
+	// Only the answer to the request we have outstanding with this peer is
+	// taken: it must start where the request started and stay inside it. Any
+	// other batch is unsolicited — it neither clears the request (which would
+	// hide a peer that is stalling the range we actually asked for) nor gets
+	// buffered.
+	if !n.matchRequest(p, blocks) {
+		Debugf("ignored unsolicited blocks", "peer", short(p.id), "from", blocks[0].Index, "count", len(blocks))
+		return
+	}
 	more := len(blocks) >= maxBlocksBatch
 
 	// The next range of a fork suffix we are already holding from this peer.
@@ -1110,6 +1297,26 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 		n.tryFork(p, fork, suffix, blocks, more)
 		return
 	}
+	// Blocks we already hold — a range that was also asked of a second peer,
+	// or one that overlapped a block pushed to us meanwhile — are dropped from
+	// the front. Without this a batch that merely overlapped our tip took the
+	// fork path and was "reorged" onto, which is how a linear sync over a slow
+	// link used to show up as a string of reorgs.
+	held := 0
+	for held < len(blocks) {
+		ours, ok := n.chain.HeaderAt(blocks[held].Index)
+		if !ok || ours.Hash != blocks[held].Hash {
+			break
+		}
+		p.noteBest(blocks[held].Index)
+		held++
+	}
+	if held == len(blocks) {
+		n.requestMoreBlocks()
+		return
+	}
+	blocks = blocks[held:]
+	first := blocks[0].Index
 	if first == 0 {
 		return // genesis is never downloaded; nothing can build below it
 	}
@@ -1126,18 +1333,21 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	applied, buffered := 0, 0
 	for i := range blocks {
 		if err := n.chain.AddBlock(blocks[i]); err != nil {
-			if n.bufferOrphan(blocks[i]) {
+			if n.bufferOrphan(blocks[i], p) || n.orphans.holds(blocks[i].Hash) {
 				buffered++
 			}
 			continue
 		}
 		n.markSeenBlock(blocks[i].Hash)
+		p.noteBest(blocks[i].Index)
 		applied++
 	}
 	applied += n.connectOrphans()
 	if applied == 0 {
 		if buffered == 0 {
 			p.send(n.getHeadersMsg()) // our tip moved under us; re-sync
+		} else {
+			n.requestMoreBlocks() // keep the other windows moving
 		}
 		return
 	}
@@ -1145,9 +1355,16 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	tip := n.chain.Tip()
 	Infof("synced blocks", "count", applied, "height", tip.Index)
 	n.broadcastExcept(Message{Type: MsgInv, Index: tip.Index, Hash: tip.Hash}, p)
-	if applied >= len(blocks) { // a full batch: there may be more
-		p.send(n.getHeadersMsg())
+	// Keep the pipeline full: the next windows go out now, not on the next
+	// tick. Once the validated headers are used up, ask for more of them —
+	// the peer that just delivered is the one known to be ahead.
+	if tip.Index >= n.highestValidHeader() {
+		if applied >= len(blocks) { // a full answer: there may be more
+			p.send(n.getHeadersMsg())
+		}
+		return
 	}
+	n.requestMoreBlocks()
 }
 
 // getHeadersMsg builds a headers request carrying our block locator.
@@ -1161,13 +1378,34 @@ func (n *Node) addPeer(p *peer) {
 	n.peersMu.Unlock()
 }
 
+// removePeer forgets a peer that has gone. Its proven best height goes with
+// it: the network's best height is the maximum over CONNECTED peers, so a
+// peer that disconnects can no longer hold it up.
 func (n *Node) removePeer(p *peer) {
 	n.peersMu.Lock()
 	delete(n.peers, p)
 	n.peersMu.Unlock()
 	n.clearRequest(p) // whatever we asked it for will have to come from someone else
+	n.forgetScore(p)
 	n.dropFork(p)
-	_ = p.conn.Close()
+	n.txReq.forget(p)
+	n.orphans.dropSource(p.id)
+	p.close()
+	n.totals.fold(p)
+}
+
+// misbehaving scores p and, when that crosses the ban threshold, disconnects
+// it. A ban that only logged left the peer connected and free to go on doing
+// whatever earned it.
+func (n *Node) misbehaving(p *peer, points int, reason string) {
+	if !n.bans.add(p.id, points) {
+		return
+	}
+	Warnf("peer banned", "peer", short(p.id), "reason", reason)
+	n.totals.mu.Lock()
+	n.totals.misbehaveDrops++
+	n.totals.mu.Unlock()
+	p.close()
 }
 
 func (n *Node) broadcast(m Message) { n.broadcastExcept(m, nil) }
@@ -1188,7 +1426,7 @@ func (n *Node) broadcastExcept(m Message, except *peer) {
 
 // caps returns this node's advertised protocol capabilities.
 func (n *Node) caps() []string {
-	c := []string{CapMempool, CapTxInv, CapCompact, CapCFilters}
+	c := []string{CapMempool, CapTxInv, CapCompact, CapCFilters, CapServesBlocks}
 	if n.cfg.Dandelion {
 		c = append(c, CapDandelion)
 	}
@@ -1197,10 +1435,23 @@ func (n *Node) caps() []string {
 
 // mempoolBatch is what we serve in answer to MsgGetMempool: our pending
 // transactions, capped so one request cannot make us serialize a full pool.
+//
+// Transactions still in their Dandelion++ stem phase are left out. They sit in
+// our pool like any other, but until they fluff the only nodes that should
+// know of them are the ones on the stem — handing them to whoever asks would
+// tell a spy exactly which node a transaction is passing through, which is
+// the thing the stem exists to hide.
 func (n *Node) mempoolBatch() []core.Transaction {
-	txs := n.mempool.All()
-	if len(txs) > maxMempoolBatch {
-		txs = txs[:maxMempoolBatch]
+	all := n.mempool.All()
+	txs := make([]core.Transaction, 0, min(len(all), maxMempoolBatch))
+	for _, tx := range all {
+		if len(txs) >= maxMempoolBatch {
+			break
+		}
+		if n.dand.inStem(tx.Hash()) {
+			continue
+		}
+		txs = append(txs, tx)
 	}
 	return txs
 }
@@ -1258,23 +1509,23 @@ func (n *Node) onBlockReceived(p *peer, b core.Block) {
 	// the hash of the real next block, after which the genuine block — pushed,
 	// pulled or compact — was dropped as a duplicate.
 	if err := b.SelfValid(); err != nil {
-		if n.bans.add(p.id, banInvalidBlock) {
-			Warnf("peer banned", "peer", short(p.id), "reason", "invalid block", "err", err)
-		}
+		n.misbehaving(p, banInvalidBlock, "invalid block: "+err.Error())
 		return
 	}
 	if n.markSeenBlock(b.Hash) {
 		return // another peer's copy got here first
 	}
-	n.noteBestHeight(b.Index)
 	if err := n.chain.AddBlock(b); err != nil {
-		// Ahead of our tip: keep it, so it connects the moment its parent lands
-		// instead of costing another round trip. Otherwise we are behind or on a
+		// Ahead of our tip: keep it if a validated header names it, so it
+		// connects the moment its parent lands. Otherwise we are behind or on a
 		// fork, and the locator finds where we diverged.
-		n.bufferOrphan(b)
+		n.bufferOrphan(b, p)
 		p.send(n.getHeadersMsg())
 		return
 	}
+	// It connected, so it is valid in context: the first point at which the
+	// peer has PROVEN this height.
+	p.noteBest(b.Index)
 	Infof("accepted block", "height", b.Index, "hash", short(b.Hash))
 	n.connectOrphans()
 	n.afterNewBlock(false)
@@ -1423,25 +1674,26 @@ func (n *Node) buildBlockFor(minerAddr string) (core.Block, []core.Transaction) 
 // assembleBlock builds the candidate block body — coinbase plus mempool-selected
 // transactions — with everything filled in except the state root and the nonce.
 func (n *Node) assembleBlock(minerAddr string) (core.Block, []core.Transaction) {
-	tip := n.chain.Tip()
-	height := tip.Index + 1
-	baseFee := n.chain.NextBaseFee()
-	txs := n.mempool.Select(n.chain, core.MaxBlockTxs) // already excludes fee < baseFee
+	// One consistent read of the chain: the parent, base fee, bits and the
+	// selected transactions all describe the same tip, so a block landing
+	// mid-selection cannot produce a template the chain then rejects.
+	tmpl := n.mempool.SelectTemplate(n.chain, core.MaxBlockTxs) // already excludes fee < baseFee
+	height, baseFee, txs := tmpl.Height, tmpl.BaseFee, tmpl.Txs
 	// Miner is paid the subsidy plus tips (fees above the base fee); the base-fee
 	// portion is burned.
 	coinbase := core.NewCoinbaseAt(minerAddr, core.CoinbaseAmount(height, txs, baseFee), height)
 	ts := time.Now().Unix()
-	if ts <= tip.Timestamp {
-		ts = tip.Timestamp + 1
+	if ts <= tmpl.PrevTimestamp {
+		ts = tmpl.PrevTimestamp + 1
 	}
 	candidate := core.Block{
 		Version:      core.SignalVersion(n.cfg.SignalBits...),
 		Index:        height,
 		Timestamp:    ts,
 		Transactions: append([]core.Transaction{coinbase}, txs...),
-		PrevHash:     tip.Hash,
+		PrevHash:     tmpl.PrevHash,
 		BaseFee:      baseFee,
-		Bits:         n.chain.NextBits(),
+		Bits:         tmpl.Bits,
 	}
 	candidate.MerkleRoot = core.MerkleRoot(candidate.Transactions)
 	return candidate, txs

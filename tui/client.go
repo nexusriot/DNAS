@@ -10,6 +10,8 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -276,13 +278,61 @@ func (c *Client) MultisigAddress(threshold int, pubkeys []string) (string, error
 
 // HDWallet generates (empty mnemonic) or restores a BIP39 HD wallet and returns
 // the mnemonic plus the first `count` derived addresses.
+//
+// It used to POST the mnemonic to the node's /wallet/hd — sending every key the
+// phrase derives over plain HTTP to a server, which may not even be the
+// user's. Derivation is now LOCAL: the phrase goes to the `dnas` binary on its
+// stdin (never argv, which `ps` shows), the binary derives with the one
+// SLIP-0010 implementation, and nothing leaves the machine. Like signing and
+// verification (selfcustody.go, VerifyTx), it is delegated rather than
+// re-implemented here.
 func (c *Client) HDWallet(mnemonic string, count int) (string, []string, error) {
-	var r struct {
-		Mnemonic  string   `json:"mnemonic"`
-		Addresses []string `json:"addresses"`
+	bin := c.bin
+	if bin == "" {
+		bin = "dnas"
 	}
-	err := c.postJSON("/wallet/hd", map[string]any{"mnemonic": mnemonic, "count": count}, &r)
-	return r.Mnemonic, r.Addresses, err
+	cmd := exec.Command(bin, "wallet", "hd", "-n", strconv.Itoa(count))
+	cmd.Stdin = strings.NewReader(strings.TrimSpace(mnemonic) + "\n")
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		if msg := lastLine(errOut.String()); msg != "" {
+			return "", nil, fmt.Errorf("%s", trimLogPrefix(msg))
+		}
+		return "", nil, fmt.Errorf("%s wallet hd: %w", bin, err)
+	}
+	return parseHDOutput(out.String())
+}
+
+// parseHDOutput reads what `dnas wallet hd` prints: a "mnemonic: ..." line and
+// one "[i] address" line per derived address.
+func parseHDOutput(text string) (string, []string, error) {
+	var phrase string
+	var addrs []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if m, ok := strings.CutPrefix(line, "mnemonic: "); ok {
+			phrase = m
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if _, addr, ok := strings.Cut(line, "] "); ok {
+				addrs = append(addrs, strings.TrimSpace(addr))
+			}
+		}
+	}
+	if phrase == "" || len(addrs) == 0 {
+		return "", nil, fmt.Errorf("unexpected output from dnas wallet hd")
+	}
+	return phrase, addrs, nil
+}
+
+// trimLogPrefix drops the "15:04:05 " a log.Fatal line starts with.
+func trimLogPrefix(s string) string {
+	if len(s) > 9 && s[2] == ':' && s[5] == ':' && s[8] == ' ' {
+		return s[9:]
+	}
+	return s
 }
 
 // Send builds a transfer (amounts in base units) via the node wallet.

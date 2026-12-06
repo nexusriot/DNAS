@@ -416,7 +416,7 @@ func writeSpend(path string, tx core.Transaction) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return wallet.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // readSpend loads a spend and SWITCHES this process to the network it was built

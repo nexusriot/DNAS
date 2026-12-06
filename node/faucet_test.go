@@ -95,19 +95,19 @@ func TestFaucetCooldownPerAddressAndRequester(t *testing.T) {
 	first, _ := wallet.New()
 	second, _ := wallet.New()
 
-	if _, err := n.FaucetFor(first.Address(), "10.0.0.1"); err != nil {
+	if _, err := n.FaucetFor(first.Address(), "10.0.1.1"); err != nil {
 		t.Fatalf("first payout: %v", err)
 	}
 	// Same address, different requester: refused on the address's cooldown.
-	if _, err := n.FaucetFor(first.Address(), "10.0.0.2"); err == nil {
+	if _, err := n.FaucetFor(first.Address(), "10.0.2.1"); err == nil {
 		t.Fatal("the same address was paid twice inside the cooldown")
 	}
 	// Different address, same requester: refused on the requester's cooldown.
-	if _, err := n.FaucetFor(second.Address(), "10.0.0.1"); err == nil {
+	if _, err := n.FaucetFor(second.Address(), "10.0.1.1"); err == nil {
 		t.Fatal("the same requester drained the faucet through a second address")
 	}
 	// Different address and requester: allowed.
-	if _, err := n.FaucetFor(second.Address(), "10.0.0.9"); err != nil {
+	if _, err := n.FaucetFor(second.Address(), "10.0.9.1"); err != nil {
 		t.Fatalf("an unrelated request was refused: %v", err)
 	}
 }
@@ -118,14 +118,14 @@ func TestFaucetRefusalDoesNotStampCooldowns(t *testing.T) {
 	n, _ := faucetNode(t, Config{FaucetCooldown: time.Hour})
 	addr, _ := wallet.New()
 	fresh, _ := wallet.New()
-	if _, err := n.FaucetFor(addr.Address(), "10.0.0.1"); err != nil {
+	if _, err := n.FaucetFor(addr.Address(), "10.0.1.1"); err != nil {
 		t.Fatalf("first payout: %v", err)
 	}
-	if _, err := n.FaucetFor(addr.Address(), "10.0.0.2"); err == nil {
+	if _, err := n.FaucetFor(addr.Address(), "10.0.2.1"); err == nil {
 		t.Fatal("expected the address cooldown to refuse this")
 	}
 	// 10.0.0.2 was never paid, so it must still be eligible.
-	if _, err := n.FaucetFor(fresh.Address(), "10.0.0.2"); err != nil {
+	if _, err := n.FaucetFor(fresh.Address(), "10.0.2.1"); err != nil {
 		t.Fatalf("a requester refused on someone else's cooldown was stamped anyway: %v", err)
 	}
 }

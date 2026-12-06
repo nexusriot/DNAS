@@ -80,7 +80,7 @@ func loadChannelKey(path, channelPath string) (*wallet.Wallet, *channelFile) {
 	if err != nil {
 		log.Fatalf("read %s: %v", channelPath, err)
 	}
-	w, _, err := wallet.LoadOrCreateEncrypted(path, walletPassphrase())
+	w, _, err := openKeyFile(path)
 	if err != nil {
 		log.Fatalf("key error: %v", err)
 	}
@@ -115,7 +115,7 @@ func channelOpen(args []string) {
 	if err != nil {
 		log.Fatalf("fee: %v", err)
 	}
-	w, _, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+	w, _, err := openKeyFile(*keyFile)
 	if err != nil {
 		log.Fatalf("key error: %v", err)
 	}
@@ -176,7 +176,7 @@ func channelCountersign(args []string) {
 	if err != nil {
 		log.Fatalf("read %s: %v", *in, err)
 	}
-	w, _, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+	w, _, err := openKeyFile(*keyFile)
 	if err != nil {
 		log.Fatalf("key error: %v", err)
 	}

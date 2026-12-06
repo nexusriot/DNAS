@@ -14,6 +14,56 @@ request. That last form is not a convenience: paging silently changed what an
 the tail, so without it the explorer, the TUI and the GUI would all have sat at
 genesis on a long chain.
 
+**Safe defaults** (`security.go`). The node binds the API to `127.0.0.1:8080`
+(`DefaultAPIAddr`); `CheckBind` refuses a non-loopback address unless a token is
+set or the operator passes `-insecure`, because an open API on a public
+interface spends the node's wallet for anyone who can reach it. In front of the
+mux, `protect` enforces, on every request:
+
+- **Host check** (DNS rebinding): `Host` must be an IP literal, `localhost` /
+  `*.localhost`, or a name given to `SetAllowedHosts` (`-api-allowed-hosts`;
+  `*` disables the check). A hostile page that re-points its own name at
+  127.0.0.1 is answered 403.
+- **Cross-site check** (CSRF): a write whose `Sec-Fetch-Site` is `cross-site` /
+  `same-site`, or whose `Origin` (including `null`) does not match `Host`, is
+  403. Non-browser callers send neither header and pass.
+- **JSON only**: a write must be `Content-Type: application/json` (415 otherwise),
+  which a plain HTML form cannot send without a CORS preflight the API never
+  grants.
+
+`POST /wallet/hd` is **token-only** now: it takes or returns a mnemonic, and a
+seed is not something to send over HTTP, so with no token configured it is 403.
+The TUI and GUI derive locally with `dnas wallet hd`. `-tls-cert`/`-tls-key`
+make `StartTLS` serve HTTPS.
+
+**Paging of the other lists** (`listpage.go`): `/mempool` (now sorted by hash,
+so a page is stable), `/assets`, `/asset/{id}`'s holders and `/names` take
+`?from=&limit=` or `?last=N`, default and cap 2000, and report the full count in
+an `X-Total-Count` header (`holders_total` in the asset body).
+
+**Idempotency** (`idempotency.go`): `POST /send` and `POST /tx` honour an
+`Idempotency-Key` header. The first answer is cached for 24h (4096 keys, keyed
+by path + credential + key); a retry with the same body gets the same answer and
+`Idempotent-Replayed: true`, a different body 422, a retry racing the first 409.
+5xx answers are not cached, so a failed attempt can be retried.
+
+**Invoices** (`invoice.go`): `POST /invoice` (guarded; `{"amount","address"?,
+"memo"?,"expires_in"?}`) records a payment request against the node's wallet or
+a given address and returns it with a `reference` and a `dnas:` URI;
+`GET /invoice/{id}` reports `pending` / `paid` / `expired`. On each block (and
+after a reorg) the node matches coin outputs to open invoices — a memo carrying
+the reference wins, otherwise the oldest open invoice for that address and
+amount — and publishes a `paid` event on `/events`. The book is in memory: a
+restart forgets open invoices.
+
+**JSON-RPC 2.0** (`jsonrpc.go`): `POST /rpc` exposes every JSON route of the
+table under its OpenAPI `operationId` (`get_info`, `post_send`, `get_block`…);
+path parameters are named params, the rest go as the query (GET) or body (POST).
+Batches up to 20, notifications, and `rpc.discover`. Each call goes through the
+route's own handler, so it needs the token exactly when the route does and the
+`Authorization` / `Idempotency-Key` headers of the outer request apply. A
+non-2xx route answer is error -32000 with `data.status`.
+
 Every request passes a **per-client token bucket** (`ratelimit.go`,
 `-apirate`/`-apiburst`), answering **429** with `Retry-After` when it is
 exceeded. `Retry-After` is the time until the bucket holds enough for that
@@ -103,12 +153,19 @@ matters: a client told "not found" concludes the chain is shorter than it is,
 when the right move is to ask another node. A body-less block serves no filter at
 all, because an empty filter is a proof of *absence*.
 
+`/pending/{address}` is the mempool's view of one address: what its own queued
+transactions take (`pending_debit`), what it has agreed to pay for others
+(`sponsored_fees`), what queued payments bring in (`pending_credit`), the
+`projected` balance once everything queued is mined, and the `next_nonce` its
+next transaction should use.
+
 SPV / light-client endpoints: `/headers`, `/header/{index}`, `/block/{index}` (both
 also take a 64-hex block hash, resolved through the chain's hash index; a hash
 not on the active chain is 404)
 (one full block body, so a light client downloads only filter-flagged blocks),
 `/proof/{txhash}` (a merkle inclusion proof, verifiable against a header's merkle
-root), `/stateproof/{addr}` (an account balance/nonce proof against the header
+root; **410** when the block's body was pruned, **503** when an offloaded body
+could not be read back, 404 only when the transaction is unknown), `/stateproof/{addr}` (an account balance/nonce proof against the header
 state root — for an account that does not exist it answers a verifiable
 *absence* proof with `found: false`, not 404, since arriving at an empty trie slot
 is itself the proof that nothing is there), `/snapshot/{height}` (the full account
@@ -161,8 +218,14 @@ route table (`routes.go`) that registers the handlers, so it cannot describe an
 endpoint that is not served or miss one that is.
 
 Event stream: `GET /events` is a Server-Sent Events stream that pushes a small
-JSON envelope on every new block, reorg, and mempool transaction, and on a failed
-ledger audit (`audit_failed`) (fed by the node's pub/sub bus).
+JSON envelope on every new block, reorg, and mempool transaction, on a failed
+ledger audit (`audit_failed`), and on a settled invoice (`paid`) (`events.go`,
+fed by the node's pub/sub bus). Every event carries a monotonic `id:`; the last
+1024 are kept in a ring, so a client reconnecting with `Last-Event-ID` (or
+`?since=ID`) gets what it missed, and when the ring no longer reaches back far
+enough a `gap` event (`{"from","to"}`) says which ids are lost — re-sync with the
+REST reads then. `?type=block,tx` and `?address=A,B` filter the stream (an
+address matches a tx's sender or recipients); `gap` always passes.
 
 Write endpoints: `POST /send` (`{"to","amount","fee","expiry"?,"lock_until"?,"memo"?,"nonce"?}`,
 signed by the node's wallet — set `nonce`+higher `fee` to fee-bump; or
@@ -174,11 +237,34 @@ fee-sponsored transfer, a native-asset transfer, or an issuance), `POST /mine`
 (`{"on":bool}`, toggle mining at runtime), `POST /generate` (`{"n":N}`, **regtest
 only**: mine N blocks on demand, at most 10000 per request), and `POST /faucet` (`{"address":…}`, testnet or
 regtest only, and only when the node was started with `-faucet` — it pays out of
-the node's own wallet, rate-limited per recipient and per client IP). When
+the node's own wallet, rate-limited per recipient and per client network, IPv4 /24
+or IPv6 /48; see below for its proof of work and budget). `POST /invoice` is
+guarded the same way. When
 `DNAS_API_TOKEN` is set these require an `Authorization: Bearer <token>` header
 (constant-time compared); reads stay open. `api.New(n)` reads the env var,
 `api.NewWithToken(n, token)` sets it explicitly (used in tests), and
-`Server.AuthEnabled()` reports whether it is on.
+`Server.AuthEnabled()` reports whether it is on (`/info` shows it as `api_auth`).
+
+The faucet's abuse controls (`faucetsite.go`, and `node/faucet.go`,
+`node/faucetpow.go` for the rules): when the node requires proof of work —
+`-faucetpow`, 20 bits by default on testnet, none on regtest; `/info` reports it
+as `faucet_pow_bits` — a claim must carry `challenge` (from `GET
+/faucet/challenge`: `{challenge, bits, expires}`, stateless, HMAC-authenticated,
+10 minutes, single use) and a `nonce` such that `sha256(challenge + address +
+nonce)` starts with `bits` zero bits. The address is inside the hash, so a
+solution cannot be redirected. A global hourly budget (`-faucetbudget`, 600 DNAS
+on testnet) caps payouts across all requesters. Refusals that clear by
+themselves — cooldown, budget — are 400 with a `Retry-After`.
+
+`-faucetlisten ADDR` serves the faucet publicly from a **separate** server
+(`FaucetSite`) with its own four routes and nothing else: `GET /` (a
+self-contained page that solves the proof of work in the browser — with
+`crypto.subtle` where the page is a secure context, a bundled SHA-256 where it
+is plain HTTP), `GET /faucet/challenge`, `POST /faucet` and `GET /info`
+(network, height, peers, payout, cooldown, `pow_bits`, budget left). It needs no
+token whatever the main API's is, keeps the same JSON-only, same-origin, body
+size and per-client rate rules, and is refused on a node without `-faucet` (so
+never on mainnet). The wallet API stays on loopback. See [TESTNET.md](../TESTNET.md).
 
 External mining: `GET /blocktemplate?address=ADDR` returns a candidate block
 (every field but the winning nonce) and `POST /submitblock` accepts an
@@ -199,11 +285,13 @@ Stateless wallet helpers (compute-only; no node state or secrets touched):
 `POST /multisig/address` (`{"threshold","pubkeys":[…]}` → M-of-N address),
 `POST /htlc/address` (`{"hash","recipient","sender","timeout"}` → HTLC contract
 address), `POST /vault/address` (`{"hot","cold","unlock"}` → time-delayed vault
-address), and `POST /wallet/hd` (`{"mnemonic"?,"passphrase"?,"count"?}` → a BIP39 mnemonic,
-generated when omitted, plus the first `count` derived HD addresses).
+address). `POST /wallet/hd` (`{"mnemonic"?,"passphrase"?,"count"?}` → a BIP39
+mnemonic plus HD addresses) is **deprecated and token-only** — see above.
 
 The root path `/` serves a self-contained web explorer (`explorer.html`, embedded
-via `//go:embed`): live status, blocks, mempool, a send form, and in-browser SPV
+via `//go:embed`): live status pushed over `/events`, blocks, the mempool with a fee-rate
+histogram, assets, names, address history, a send form (asking for the API
+token, kept in `sessionStorage`, when the node has one), and in-browser SPV
 verification. `Handler()` returns the mux so tests can drive it with `httptest`.
 
 See the root README for the full table. Depends on `core` and `node`.

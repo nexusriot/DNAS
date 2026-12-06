@@ -15,6 +15,9 @@
 #
 # Run: ./scripts/swap-demo.sh   (edit the 191xx ports below if they are taken)
 set -uo pipefail
+# Throwaway demo keys in a temp dir, with no terminal to ask for a passphrase:
+# opt out of key-file encryption explicitly (it is on by default).
+export DNAS_WALLET_PLAINTEXT=1
 cd "$(dirname "$0")/.."
 
 BIN=$(mktemp -d)/dnas
@@ -36,7 +39,7 @@ wait_height() { while [ "$(height)" -lt "$1" ]; do sleep 0.5; done; }
 wait_balance() { while [ "$(balance "$1")" -lt "$2" ]; do sleep 0.5; done; }
 wait_asset() { while [ "$(asset_of "$1" "$2")" -lt "$3" ]; do sleep 0.5; done; }
 
-run() { ( cd "$DATA/node" && exec "$BIN" node -listen :19100 -api :19180 -mine -db chain.db -wallet w.json </dev/null ); }
+run() { ( cd "$DATA/node" && exec "$BIN" node -listen :19100 -api 127.0.0.1:19180 -mine -db chain.db -wallet w.json </dev/null ); }
 run >"$DATA/node.log" 2>&1 &
 wait_api "$API"
 

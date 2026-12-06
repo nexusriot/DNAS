@@ -168,6 +168,11 @@ func (a Account) withAssetDelta(id string, delta int64) Account {
 const (
 	AssetOpMint = "mint"
 	AssetOpBurn = "burn"
+	// AssetOpSeal permanently gives up minting: once applied, the asset's
+	// supply is fixed and no mint is ever accepted again. It carries no amount.
+	// Valid only from UpgradeAssetSupply on, and only for an asset whose total
+	// is tracked (issued at or after that upgrade) — see assetsupply.go.
+	AssetOpSeal = "seal"
 )
 
 // AssetOp is a management operation on an existing asset. It travels on a
@@ -184,7 +189,7 @@ type AssetOp struct {
 
 // KnownAssetOp reports whether op is an operation this build understands.
 func KnownAssetOp(op string) bool {
-	return op == AssetOpMint || op == AssetOpBurn
+	return op == AssetOpMint || op == AssetOpBurn || op == AssetOpSeal
 }
 
 // Validate checks an operation's shape, independent of any chain state.
@@ -193,7 +198,13 @@ func (o *AssetOp) Validate() error {
 		return errors.New("no asset operation")
 	}
 	if !KnownAssetOp(o.Op) {
-		return fmt.Errorf("unknown asset operation %q (mint | burn)", o.Op)
+		return fmt.Errorf("unknown asset operation %q (mint | burn | seal)", o.Op)
+	}
+	if o.Op == AssetOpSeal {
+		if o.Amount != 0 {
+			return errors.New("a seal carries no amount")
+		}
+		return validTicker(o.Ticker)
 	}
 	if o.Amount == 0 || o.Amount > MaxAssetSupply {
 		return fmt.Errorf("asset operation amount must be in 1..%d", MaxAssetSupply)

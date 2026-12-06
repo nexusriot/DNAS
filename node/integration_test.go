@@ -95,3 +95,23 @@ func TestThreeNodeDiscoveryAndSync(t *testing.T) {
 		t.Fatalf("node C did not converge: A @%d, C @%d", nodeA.chain.Height(), nodeC.chain.Height())
 	}
 }
+
+// TestMutualDialKeepsOneSessionAndOneSlot: two nodes seeded with each other
+// end with ONE session, and the side whose dial lost the tie-break gives its
+// outbound slot back instead of re-dialing a peer it already holds.
+func TestMutualDialKeepsOneSessionAndOneSlot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("networked integration test")
+	}
+	addrA, addrB := freeAddr(t), freeAddr(t)
+	a := startTestNode(t, addrA, []string{addrB}, false)
+	b := startTestNode(t, addrB, []string{addrA}, false)
+	ok := waitFor(40*time.Second, func() bool {
+		return len(a.PeerAddrs()) == 1 && len(b.PeerAddrs()) == 1 &&
+			a.book.dialCount()+b.book.dialCount() == 1
+	})
+	if !ok {
+		t.Fatalf("peers a=%d b=%d, dial slots a=%d b=%d (want 1 session, 1 slot)",
+			len(a.PeerAddrs()), len(b.PeerAddrs()), a.book.dialCount(), b.book.dialCount())
+	}
+}

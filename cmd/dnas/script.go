@@ -254,7 +254,7 @@ func scriptSpend(args []string) {
 	// hash mismatch.
 	var witness []core.HexBytes
 	for _, kf := range splitList(*keyFiles) {
-		w, _, err := wallet.LoadOrCreateEncrypted(kf, walletPassphrase())
+		w, _, err := openKeyFile(kf)
 		if err != nil {
 			log.Fatalf("key %s: %v", kf, err)
 		}

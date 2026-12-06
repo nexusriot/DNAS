@@ -102,7 +102,8 @@
         <div class="field"><label>amount (DNAS)</label><input id="sendAmt" value="1"></div>
         <div class="field"><label>fee (DNAS)</label><input id="sendFee" value="0.1"></div>
         <div class="field"><label>memo (optional)</label><input id="sendMemo" placeholder=""></div>
-        <button onclick="doSend()">Send</button>
+        <div class="field" id="tokenRow" style="display:none"><label>API token (kept in this tab only)</label><input id="apiToken" type="password" autocomplete="off" oninput="saveToken()"></div>
+        <button id="sendBtn" onclick="doSend()">Send</button>
         <div class="result" id="sendResult"></div>
       </div>
     </div>
@@ -127,10 +128,14 @@
   <div id="blocks"></div>
 
   <h2>Mempool (<span id="mpcount">0</span>)</h2>
+  <div id="feehist"></div>
   <div id="mempool"></div>
 
   <h2>Assets</h2>
   <div id="assets"></div>
+
+  <h2>Names</h2>
+  <div id="names"></div>
 
   <h2>Over time</h2>
   <div class="charts" id="charts"></div>
@@ -149,7 +154,25 @@ const fmt = u => (Number(u) / COIN).toFixed(8);
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const when = ts => new Date(Number(ts) * 1000).toLocaleString();
 
+// The API token, when the node has one, lives in sessionStorage: it survives a
+// reload of this tab and nothing else — not other tabs, not a restart of the
+// browser — and it is never put in a URL.
+function apiToken() { try { return sessionStorage.getItem("dnasApiToken") || ""; } catch (e) { return ""; } }
+function saveToken() {
+  try { sessionStorage.setItem("dnasApiToken", document.getElementById("apiToken").value.trim()); } catch (e) {}
+  updateSendForm();
+}
+
+// Writes go out as application/json — the node refuses anything else, which is
+// what stops another page from posting to it without a CORS preflight — and
+// carry the bearer token when one was entered.
 async function j(url, opts) {
+  opts = opts || {};
+  if (opts.method && opts.method !== "GET") {
+    opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+    const tok = apiToken();
+    if (tok) opts.headers["Authorization"] = "Bearer " + tok;
+  }
   const r = await fetch(url, opts);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || ("HTTP " + r.status));
   return r.json();
@@ -275,12 +298,30 @@ function renderBlocks(chain) {
   }
 }
 
-function renderMempool(txs) {
-  document.getElementById("mpcount").textContent = txs.length;
+function renderMempool(txs, total) {
+  document.getElementById("mpcount").textContent = total == null ? txs.length : total;
   const el = document.getElementById("mempool");
   el.innerHTML = txs.length
     ? txs.map(t => `<div class="card">${txLine(t)}</div>`).join("")
     : '<div class="card muted">empty</div>';
+  if (total != null && total > txs.length)
+    el.innerHTML += `<div class="card muted">showing ${txs.length} of ${total}</div>`;
+}
+
+// The fee-rate histogram: where a new transaction would sit in the queue.
+function renderFeeHist(st) {
+  const el = document.getElementById("feehist");
+  if (!st || !st.count || !(st.buckets || []).length) { el.innerHTML = ""; return; }
+  const max = Math.max(...st.buckets.map(b => b.count || 0), 1);
+  el.innerHTML = `<div class="card"><div class="muted">fee rate (base units/byte) · median ${st.median_rate} · base fee ${st.base_fee}</div>` +
+    st.buckets.map(b => `<div class="mono">${b.from_rate}${b.to_rate ? "–" + b.to_rate : "+"} <span style="display:inline-block;background:#4a7;height:8px;width:${Math.round(200 * (b.count || 0) / max)}px"></span> ${b.count}</div>`).join("") +
+    `</div>`;
+}
+
+function renderNames(list) {
+  const el = document.getElementById("names");
+  if (!list || !list.length) { el.innerHTML = '<div class="card muted">none registered</div>'; return; }
+  el.innerHTML = list.map(n => `<div class="card"><span class="idx">${esc(n.name)}</span> → <span class="mono">${esc(short(n.owner, 20))}</span> <span class="muted">expires at ${n.expires}</span></div>`).join("");
 }
 
 // One box for every kind of identifier, because a person looking something up
@@ -319,6 +360,15 @@ async function searchAddress(a) {
   const assets = acc.assets || {};
   for (const [id, amount] of Object.entries(assets)) {
     html += `<div class="muted mono">${amount} units of ${esc(short(id, 16))}</div>`;
+  }
+  // With -addrindex the node can say what touched the address, not just what
+  // it holds now; without it that would be "no history" for everybody, so it is
+  // not asked.
+  if (window.dnasInfo && window.dnasInfo.address_index) {
+    const h = await j("/address/" + encodeURIComponent(a) + "/history?limit=25").catch(() => null);
+    const entries = (h && h.entries) || [];
+    html += `<div class="muted" style="margin-top:6px">history: ${h ? h.total : 0} transaction(s), ${entries.length} shown</div>` +
+      entries.map(e => `<div>#${e.height} · ${e.confirmations} conf · ${txLine(e.tx)}</div>`).join("");
   }
   return html;
 }
@@ -497,12 +547,17 @@ async function refresh() {
     // ?last= asks for the NEWEST blocks. The bulk reads are paged, so a plain
     // /chain returns the first page — past the page limit that is the oldest
     // blocks, and this panel would sit frozen in the distant past.
-    const [info, chain, mp, supply] = await Promise.all(
-      [j("/info"), j("/chain?last=12"), j("/mempool"), j("/supply")]);
+    const mpResp = await fetch("/mempool?limit=50");
+    const mpTotal = Number(mpResp.headers.get("X-Total-Count"));
+    const mp = mpResp.ok ? await mpResp.json() : [];
+    const [info, chain, supply] = await Promise.all(
+      [j("/info"), j("/chain?last=12"), j("/supply")]);
+    window.dnasInfo = info;
+    updateSendForm();
     // The panels below are best-effort: a node that predates any of these
     // endpoints still renders the rest of the page rather than going blank.
     const [assets, health, stats, reorgs, series, rich] = await Promise.all([
-      j("/assets").catch(() => null),
+      j("/assets?limit=50").catch(() => null),
       jAny("/health").catch(() => null),
       j("/chainstats").catch(() => null),
       j("/reorgs").catch(() => null),
@@ -528,8 +583,10 @@ async function refresh() {
     document.getElementById("chips").innerHTML =
       chips.map(([k, v]) => `<div class="chip"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join("");
     renderBlocks(chain);
-    renderMempool(mp || []);
+    renderMempool(mp || [], isNaN(mpTotal) ? null : mpTotal);
+    renderFeeHist(await j("/mempool/stats").catch(() => null));
     renderAssets(assets);
+    renderNames(await j("/names?limit=50").catch(() => null));
     renderCharts(series);
     renderRichList(rich);
     renderNodeInfo(info, health, stats, reorgs);
@@ -583,6 +640,18 @@ function applyPaymentURI() {
   if (uri.memo) document.getElementById("sendMemo").value = uri.memo;
   document.getElementById("sendResult").innerHTML =
     '<span class="ok">read payment URI</span> — check the amount before sending';
+}
+
+// With auth on the node, Send needs the token; without one entered the button
+// is disabled rather than left to fail with a 401 every time.
+function updateSendForm() {
+  const auth = !!(window.dnasInfo && window.dnasInfo.api_auth);
+  document.getElementById("tokenRow").style.display = auth ? "" : "none";
+  const ready = !auth || apiToken() !== "";
+  document.getElementById("sendBtn").disabled = !ready;
+  if (auth && !ready)
+    document.getElementById("sendResult").innerHTML =
+      '<span class="muted">this node requires an API token to send</span>';
 }
 
 async function doSend() {
@@ -650,16 +719,33 @@ async function verifyTx() {
 }
 
 async function tick() { await refresh(); await refreshWallet(); }
+try { document.getElementById("apiToken").value = apiToken(); } catch (e) {}
 tick();
 
-// Live push via Server-Sent Events: refresh immediately on every block, reorg,
-// or mempool transaction. A slow interval remains as a safety net (and covers
-// browsers without EventSource or a briefly dropped stream).
+// Live push via Server-Sent Events instead of polling. A block, a reorg or a
+// gap (events this page missed while disconnected — EventSource resumes with
+// Last-Event-ID, and the node says when it could not replay everything)
+// refreshes the whole page; a mempool transaction only redraws the mempool. The
+// refresh is coalesced so a burst of events costs one round of requests.
+// Polling is only the fallback for a browser without EventSource, plus a slow
+// safety net.
+const timers = new Map();
+function soon(fn) {
+  if (!timers.has(fn)) timers.set(fn, setTimeout(() => { timers.delete(fn); fn(); }, 300));
+}
+async function refreshMempool() {
+  try {
+    const r = await fetch("/mempool?limit=50");
+    renderMempool(await r.json(), Number(r.headers.get("X-Total-Count")));
+    renderFeeHist(await j("/mempool/stats").catch(() => null));
+  } catch (e) {}
+}
 if (window.EventSource) {
   const es = new EventSource("/events");
-  for (const ev of ["block", "reorg", "tx"]) es.addEventListener(ev, tick);
+  for (const ev of ["block", "reorg", "gap", "paid"]) es.addEventListener(ev, () => soon(tick));
+  es.addEventListener("tx", () => soon(refreshMempool));
 }
-setInterval(tick, window.EventSource ? 10000 : 2000);
+setInterval(tick, window.EventSource ? 60000 : 2000);
 </script>
 </body>
 </html>

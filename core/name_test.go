@@ -309,3 +309,52 @@ func TestNameFieldsDoNotChangeStateRootWithoutNames(t *testing.T) {
 		t.Fatal("scheduling the name service changed the state root of a chain with no names")
 	}
 }
+
+// A renew, transfer or release from an address that does not hold the name is
+// refused at admission. It used to be admitted and then skipped by Select
+// forever, holding the sender's nonce so every later payment from them failed.
+func TestMempoolRefusesNameOpsFromNonOwner(t *testing.T) {
+	alice, _ := wallet.New()
+	mallory, _ := wallet.New()
+	bc, mp := nameChain(t, alice)
+	mineTxs(t, bc, alice, nameTx(t, alice, &NameOp{Op: NameOpRegister, Name: "alice"}, 0))
+	mineTxs(t, bc, alice, signedTx(t, alice, mallory.Address(), 10*Coin, testFee, 1))
+	matureCoinbase(t, bc)
+	mp.Reconcile(bc.Height())
+
+	for _, op := range []*NameOp{
+		{Op: NameOpTransfer, Name: "alice", Target: mallory.Address()},
+		{Op: NameOpRelease, Name: "alice"},
+		{Op: NameOpRenew, Name: "alice"},
+	} {
+		if ok, err := mp.Add(nameTx(t, mallory, op, 0)); ok || err == nil {
+			t.Fatalf("%s of someone else's name was admitted", op.Op)
+		}
+	}
+	// The sender's nonce is still free for an ordinary payment.
+	if ok, err := mp.Add(signedTx(t, mallory, alice.Address(), Coin, testFee, 0)); !ok {
+		t.Fatalf("mallory's payment after the refused name op: %v", err)
+	}
+	// The owner's own transfer is still admitted.
+	if ok, err := mp.Add(nameTx(t, alice, &NameOp{Op: NameOpTransfer, Name: "alice", Target: mallory.Address()}, 2)); !ok {
+		t.Fatalf("owner's transfer: %v", err)
+	}
+	// And so is the recipient's follow-up behind the queued transfer to them.
+	if ok, err := mp.Add(nameTx(t, mallory, &NameOp{Op: NameOpRenew, Name: "alice"}, 1)); !ok {
+		t.Fatalf("recipient's renew behind a queued transfer: %v", err)
+	}
+}
+
+// A registration and the transfer that follows it may queue together.
+func TestMempoolAdmitsOpsBehindAQueuedRegistration(t *testing.T) {
+	alice, _ := wallet.New()
+	bob, _ := wallet.New()
+	bc, mp := nameChain(t, alice)
+	mp.Reconcile(bc.Height())
+	if ok, err := mp.Add(nameTx(t, alice, &NameOp{Op: NameOpRegister, Name: "fresh"}, 0)); !ok {
+		t.Fatal(err)
+	}
+	if ok, err := mp.Add(nameTx(t, alice, &NameOp{Op: NameOpTransfer, Name: "fresh", Target: bob.Address()}, 1)); !ok {
+		t.Fatalf("transfer behind a queued registration: %v", err)
+	}
+}

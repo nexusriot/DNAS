@@ -24,6 +24,10 @@ cd "$(dirname "$0")/.."
 
 GO=${GO:-go}
 BENCHTIME=${BENCHTIME:-50x}
+# go test's default 10m timeout is not enough: BenchmarkSelectReference alone is
+# 50 runs of several seconds each, and on a loaded or one-vCPU machine the whole
+# set ran past 10m and would have been killed with a panic instead of a result.
+BENCHTIMEOUT=${BENCHTIMEOUT:-60m}
 BASELINE=${BASELINE:-benchmarks/baseline.txt}
 # A benchmark must be this many times slower than the baseline to fail.
 THRESHOLD=${THRESHOLD:-2.5}
@@ -44,8 +48,9 @@ trap 'rm -f "$out"' EXIT
 
 echo "==== running benchmarks (benchtime=$BENCHTIME) ===="
 # -run XXX so no correctness test runs: this measures, it does not verify.
-$GO test ./core/ -run XXX -bench . -benchtime "$BENCHTIME" -benchmem |
-	grep -E '^Benchmark' | tee "$out"
+# --line-buffered so each result shows as it lands, not all at once at the end.
+$GO test ./core/ -run XXX -bench . -benchtime "$BENCHTIME" -benchmem -timeout "$BENCHTIMEOUT" |
+	grep --line-buffered -E '^Benchmark' | tee "$out"
 
 normalize() {
 	# name -> ns/op, dropping the -N worker suffix so a run on a machine with a

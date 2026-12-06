@@ -22,10 +22,29 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   toggle — the primitive behind `POST /generate`.
 - `sync.go` — sync liveness. Every ranged block request is recorded against the
   peer it went to; a `syncLoop` tick drops (and ban-scores) a peer that has not
-  answered within `blockRequestTimeout` and frees its slot, tracks the highest
-  height any peer has announced so it knows when it is behind, and keeps up to
-  `maxSyncPeers` ranges in flight across different peers. Without this a peer that
-  answers pings while serving no bodies stalls catch-up indefinitely.
+  answered within `blockRequestTimeout` and frees its slot, and keeps up to
+  `maxSyncPeers` ranges in flight across different peers (never to a light
+  client). Without this a peer that answers pings while serving no bodies
+  stalls catch-up indefinitely. The network's best height is the max over
+  CONNECTED peers of what each has PROVEN — raised only by header batches that
+  validate including the expected difficulty, or by blocks that connect; a bare
+  `inv` no longer moves it, and it falls when the peer leaves. A `blocks` answer
+  counts only if it matches the request outstanding with that peer.
+- `blocksched.go` — the block-download scheduler. Each peer is scored on what
+  it delivers (EWMA of blocks/s from request to answer; an unmeasured peer is
+  ranked as good as the best measured one so it gets tried, ties go to the lower
+  round trip) and asked for a window sized to that rate (`minBlockWindow` to a
+  full batch). It works from GAPS — heights a validated header names that are
+  neither in flight nor buffered — so a short answer, a departed peer or a
+  retired request is re-asked at once; the lowest gap goes to the fastest idle
+  peer, and nothing is requested further ahead than the orphan pool can hold
+  (`orphanPoolCapacity` overall, `maxOrphansPerPeer` per peer). A range blocking
+  the tip that runs well past its peer's own rate is STOLEN (re-asked of a faster
+  idle peer); once filled elsewhere the slow request is retired without a ban.
+  Only a peer that answers nothing within `blockRequestTimeout` is a staller.
+  A batch overlapping blocks already held is trimmed and treated as an
+  extension, not a fork. `/peers` shows `dl_blocks_per_sec`/`dl_window`;
+  `/metrics` has `dnas_sync_*`.
 - `forksync.go` — a fork is resolved by the SUFFIX, in ranges. The peer's
   headers say where its chain leaves ours; bodies come `maxBlocksBatch` at a time
   and a reorg is attempted on what has arrived. A full batch that loses the fork
@@ -73,9 +92,10 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   broadcast learns of it on connect. The request waits until catch-up completes:
   admission is checked against confirmed state, so a node still syncing would
   reject everything it was told.
-- `orphan.go` — `orphanPool`: bounded, `SelfValid`-gated buffer of blocks whose
-  parent has not arrived yet (gossip races, and out-of-order parallel ranges),
-  connected as soon as the parent lands instead of being refetched.
+- `orphan.go` — `orphanPool`: bounded buffer of blocks whose parent has not
+  arrived yet (out-of-order parallel ranges), connected as soon as the parent
+  lands instead of being refetched. Admission needs a validated header naming
+  the block plus `SelfValid`, and each source peer may hold at most one batch.
 - **Lifecycle** — `Start` launches the accept loop, a dial loop per known peer, the
   sync loop and the miner; `Shutdown` closes an internal quit channel they all select on (plus the
   listener, to unblock `Accept`), so a stopped node stops mining, accepting and
@@ -105,15 +125,39 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   batch naming its start height when the peer has nothing newer.
 - Eclipse/DoS resistance: inbound connections are admitted (`admitInbound`) under
   a total and per-IP-group cap (loopback exempt); each peer read loop runs a
-  token-bucket `rateLimiter` (`ratelimit.go`) and the whole-chain request is
-  throttled per peer. The orphan pool is bounded in **bytes** as well as in
-  count (`orphan.go`): 200 maximum-size blocks is half a gigabyte, and an
-  orphan's proof of work is cheap on a low-difficulty fork.
+  token-bucket `rateLimiter` (`ratelimit.go`), and what a peer may make us
+  SERVE is bounded in bytes by a per-peer upload budget (`byteBudget` in
+  `peer.go`: 4 MiB/s, 64 MiB burst; a `getblocks` answer is cut short when it
+  runs dry). The orphan pool is bounded in **bytes** as well as in count
+  (`orphan.go`), takes only blocks a validated header names (the header passed
+  linkage, PoW and the EXPECTED difficulty), and caps each peer's share
+  (`maxOrphansPerPeer`).
+- `peer.go` — one connected peer: a bounded **send queue** (1024 messages)
+  drained by its own writer goroutine, so `broadcastExcept`/`announceTx`/
+  `announceBlock` never wait on a slow peer (a peer whose queue fills is
+  dropped); its proven best height; the address it is KNOWN to be (`verified`:
+  the dialed address, or an inbound hello only when it names the connection's
+  own IP — `connectedTo` uses this, never the self-claimed hello); and its
+  counters (bytes and messages in/out by type, ping RTT, queue drops, upload
+  bytes), surfaced in `Peers()` and the node-wide `P2PStats()`.
+- `p2pv3.go` — the protocol-version-3 handlers: `getdata` by hash with
+  `notfound`, `reject`, `feefilter` updates, upload budgeting, and timestamped
+  address gossip (`Addrs`: address, last-known-good time, capabilities) with
+  stale/future/non-serving entries screened out. Gossip only feeds the
+  addrman; dials are chosen by `addrman.Select`.
 - `ban.go` — `banbook`: ban scoring. Failed handshakes are scored by IP (loopback
-  exempt); post-authentication fraud (bad header chains, or blocks failing their own
-  `SelfValid` PoW/merkle check) by identity. A plain fork is not penalised.
+  exempt; IPv6 by its /64); post-authentication fraud (bad header chains, headers
+  at the wrong difficulty, or blocks failing their own `SelfValid` PoW/merkle
+  check) by identity. A plain fork is not penalised. Reaching the threshold
+  **disconnects** the peer (`Node.misbehaving`); scores below it decay (one
+  point per 6 minutes); a ban lasts 24 hours; the table and `bans.json` are
+  capped at 4096 entries (least-recently-touched scores evicted first).
 - Keepalive: an established connection is pinged (`ping`/`pong`) and dropped if it
-  falls silent past an idle read deadline, so a dead peer doesn't leak a slot.
+  falls silent past an idle read deadline, so a dead peer doesn't leak a slot. A
+  version-3 ping carries a nonce the pong echoes, which measures the RTT.
+- **One session per identity** (`admitPeer`): a duplicate is refused; when two
+  nodes dial each other, the connection dialed by the lower identity survives on
+  both ends.
 - `peerbook.go` — known-peer bookkeeping for discovery: dedup, self-exclusion
   and an outbound-dial cap. The book is capped (4096 entries, addresses ≤ 262
   bytes) and `getpeers` answers a bounded sample, so gossip cannot grow it
@@ -144,8 +188,10 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   binary. Block, header and transaction bytes come from `core` rather than
   being re-encoded here. Every length is checked against the bytes remaining
   before it is used to allocate — these are bytes from a peer that has proved
-  nothing. Every send has a 20s write deadline (`peerWriteTimeout`): a peer
-  that stops reading is disconnected instead of blocking relay node-wide.
+  nothing. Every write has a 20s deadline (`peerWriteTimeout`), on the peer's
+  own writer goroutine. Version-3 fields (`fAddrs`, `fReason`, `fOf`,
+  `fFeeRate`, `fNonce`) are only ever written to a peer that negotiated 3: the
+  decoder refuses an unknown field, so this is what keeps older peers working.
 - `framecap.go` — **per-message-type frame caps**. A flat 64 MiB ceiling let a
   peer announce a 64 MiB `ping` and have it allocated; the binary format puts the
   type first, so a short peek identifies it and an oversized frame is refused
@@ -160,7 +206,10 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   falls back to a full fetch.
 - `txrelay.go` — announcement-based transaction relay (`txinv`): announce the
   id, let a peer pull what it lacks. An announcement is not recorded as seen, so
-  a peer that announces and never delivers cannot suppress the transaction.
+  a peer that announces and never delivers cannot suppress the transaction:
+  every other announcer is remembered (up to 8), and when the asked peer times
+  out, answers `notfound` or disconnects, the next one is asked. Peers that sent
+  a `feefilter` are not told about transactions paying less.
 - `cfilterwire.go` / `lightclient.go` — compact filters on the peer wire, and a
   light client that speaks the peer protocol (`FetchCFHeaders`,
   `CompareCFHeaderChains`) so `dnas spv -peers` can ask several nodes and a
@@ -173,7 +222,14 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   subscribe/authorize/notify/submit. The framing is Stratum's; the job is a DNAS
   candidate block, so it is not Bitcoin-miner compatible and does not pretend to be.
   Sessions are capped (1024 overall, 64 per IP), must authorize within 30s
-  and are dropped after 10 minutes of silence.
+  and are dropped after 10 minutes of silence. The job template is built once
+  per tip change (plus once per 30s refresh) and shared by all sessions; each
+  session's job only adds its own extranonce. `mining.subscribe` must come first
+  (error 25); one successful `mining.authorize` per session (error 24; the
+  session is dropped after 3 failed attempts); `mining.submit` is rate-limited
+  to 5/s with a burst of 20 (error 26; disconnected after 50 refused submits).
+  The 30s tick re-checks the tip and sends a clean job if a tip-change event was
+  missed.
 - `pool.go` — pool accounting: per-miner vardiff share targets and a PPLNS
   payout window (`/pool`), persisted with the node's soft state. The share
   ledger (`shares.go`) rejects a duplicate share on the same tip, so a miner
@@ -189,7 +245,14 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   `inv`/`getdata`/`block`, `cmpctblock`/`getblocktxn`/`blocktxn`,
   `getheaders`/`headers` (+locator), `getblocks`/`blocks`,
   `getcfilters`/`cfilters`, `getcfheaders`/`cfheaders`,
-  and `ping`/`pong` (keepalive).
+  and `ping`/`pong` (keepalive). `ProtocolVersion` is 3 and each connection
+  speaks the highest common version; v3 adds `notfound`, `reject`,
+  `sendheaders`, `feefilter`, ping nonces, `getdata` by hash, and timestamped
+  `Addrs` gossip, plus the `blocks` (serves block bodies) and `client` (light
+  client: never assigned block ranges) capabilities.
+- **Mempool privacy** — `getmempool` is answered once per connection and leaves
+  out transactions still in their Dandelion++ stem phase (`dandelion.inStem`);
+  `gettx` does not serve them either.
 - `dandelion.go` — Dandelion++ transaction relay: a new tx is forwarded down a
   private **stem** to one epoch-stable successor, then **fluffs** into a normal
   broadcast (by chance, on embargo timeout, or when no capable successor exists),
@@ -200,18 +263,37 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
 - **Injectable transport:** `Node.dialFn`/`listenFn` default to TCP but let tests
   drive nodes over an in-memory switchboard with latency and partitions
   (`simnet_test.go`), for adversarial reorg/finality/sync convergence testing.
+  `soak_test.go` runs a network of honest nodes plus a withholding miner, a
+  slow/stalling body server and a spammer under random mining, partitions,
+  latency and churn, asserting reconvergence, bounded structures and no
+  goroutine leak; `DNAS_SOAK=2h` makes it a real soak (`DNAS_SOAK_SEED` replays).
 - `events.go` — a tiny in-process publish/subscribe bus. `Node.Subscribe()`
   hands out a buffered `<-chan Event` plus an unsubscribe func; an
   `Event{Type: "block"|"reorg"|"tx"|"audit_failed", …}` is emitted on
   mined/accepted/synced blocks, reorgs, mempool txs, and a failed self-audit. A slow subscriber drops events rather than
   blocking the node. The API's `/events` SSE endpoint consumes it.
 - `webhook.go` — `-webhook URL` POSTs every event to a service that wants to be
-  *called* rather than hold an SSE connection open. Delivery runs off a bounded
-  queue on its own goroutine and never blocks block processing (a receiver far
-  enough behind loses events); 5xx and transport errors are retried with a
-  growing delay, a 4xx is not, and every delivery carries the network and the
-  node's height so a receiver can spot a gap. `WebhookStats` feeds `/webhooks`,
-  because a silently failing webhook is otherwise invisible from outside.
+  *called* rather than hold an SSE connection open. Each URL has its own bounded
+  queue (256 events) and delivery goroutine, so a slow or dead receiver delays
+  and drops only its own events, and none of it blocks block processing; 5xx
+  and transport errors are retried with a growing delay, a 4xx is not, and every
+  delivery carries the network and the node's height so a receiver can spot a
+  gap. `WebhookStats` (totals across URLs) feeds `/webhooks`, because a silently
+  failing webhook is otherwise invisible from outside.
+
+  **Signed webhooks.** Set `DNAS_WEBHOOK_SECRET` (or `-webhooksecret S`; the
+  environment keeps it out of `ps`) and every delivery carries
+  `X-DNAS-Timestamp: <unix seconds>` and `X-DNAS-Signature: sha256=<hex>`, where
+  the hex is `HMAC-SHA256(secret, timestamp + "." + body)` over the exact raw
+  request body bytes. To verify, recompute the HMAC over the raw body before
+  parsing it, compare in constant time, and reject timestamps more than a few
+  minutes from your own clock (this blocks replays). Retries are re-signed with
+  a fresh timestamp. Go receivers can call
+  `node.VerifyWebhook(secret, ts, sig, body, time.Now(), 5*time.Minute)`.
+- **Dialing** — every connect is bounded by `dialTimeout` (10s), and a dial loop
+  that fails `maxDialLoopFailures` (6) connects in a row ends and frees its
+  outbound slot (operator-configured peers are never retired from the addrman,
+  so the next refill picks them again). Nothing is dialed straight from gossip.
 - **Dial backoff** — a failed dial doubles its retry interval up to
   `dialRetryMax` (5 minutes), and an established session resets it. A socket
   that connects but is refused — a pin the peer does not match, a wrong netkey,

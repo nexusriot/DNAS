@@ -95,11 +95,28 @@ DNAS (`1.5`); the HTTP API takes integer base units (`150000000`).
 
 ```sh
 mkdir -p ~/dnas-a && cd ~/dnas-a
-dnas node -listen :3000 -api :8080 -mine
+dnas node -listen :3000 -mine        # the API is on 127.0.0.1:8080
 ```
 
 On first run it creates `wallet.json` (your keys) and `chain.db` (the append-only
-chain) in the current directory. `-mine` starts mining; the block reward
+chain) in the current directory. **The key file is encrypted**: the node asks for
+a new passphrase (twice) in the terminal, or takes it from
+`DNAS_WALLET_PASSPHRASE`. Started with no terminal and no passphrase it refuses
+to create an unencrypted key unless you opt out explicitly
+(`DNAS_WALLET_PLAINTEXT=1` or `-plaintext-wallet` — fine for a throwaway regtest
+node, not for coin you care about). A node started in the background (`dnas
+node … &`, a service) has no terminal to ask on, so export
+`DNAS_WALLET_PASSPHRASE` first — the examples below that end in `&` assume you
+have.
+
+> **Secure defaults (new in this release — a breaking change).** The HTTP API
+> listens on **127.0.0.1:8080 only**. Binding it to another interface
+> (`-api :8080`, `-api 0.0.0.0:8080`) is **refused** unless `DNAS_API_TOKEN` is
+> set — anyone who can reach an open API can spend the node's wallet — or you
+> pass `-insecure`. Write requests must be `Content-Type: application/json` and
+> come from the same origin (no cross-site browser posts), and requests must name
+> a loopback host, an IP, or a name listed with `-api-allowed-hosts` (DNS
+> rebinding protection). `-tls-cert`/`-tls-key` serve the API over HTTPS. See §8f. `-mine` starts mining; the block reward
 (50 DNAS, halving every 210 000 blocks) is paid to this node's wallet. A block
 is targeted every 60 seconds, so a mainnet node climbs by 50 DNAS a minute. For
 a chain that moves as fast as you can type, use `-regtest` and `POST /generate`
@@ -130,14 +147,19 @@ dnas wallet address -o alice.json      # print an existing wallet's address
 dnas wallet pubkey -o alice.json       # print its public key (to build multisig/HTLC scripts)
 ```
 
-Encrypt the key file at rest (PBKDF2 + AES-256-GCM). Set the passphrase in the
-environment (kept out of `ps`); it's honored by `wallet new/address` and by
-`node`:
+New key files are **encrypted at rest by default** (PBKDF2-HMAC-SHA256 with
+600,000 rounds + AES-256-GCM). In a terminal you are asked for the passphrase
+with echo off; for scripts set it in the environment (kept out of `ps`):
 
 ```sh
 export DNAS_WALLET_PASSPHRASE='correct horse battery staple'
-dnas wallet new -o alice.json          # now written encrypted
+dnas wallet new -o alice.json          # written encrypted, no prompt
+DNAS_WALLET_PLAINTEXT=1 dnas wallet new -o throwaway.json   # explicit opt-out
 ```
+
+Older key files keep working: plaintext ones still open without a passphrase,
+and ones encrypted under the old 200,000-round setting still decrypt — `dnas
+wallet passphrase -o FILE` re-encrypts one under the current setting.
 
 Addresses carry a checksum, so a mistyped recipient is rejected instead of
 burning coins.
@@ -154,17 +176,25 @@ echo "<phrase>" | dnas wallet restore -o alice.json -index 0   # rebuild from ba
 dnas wallet multisig -threshold 2 -pubkeys <pk1>,<pk2>,<pk3>
 ```
 
-A running node also exposes these as stateless HTTP helpers (handy for the GUI/TUI
-and scripts — the node stores nothing and holds no secret):
+HD derivation is done **locally** — a mnemonic is every key it derives and
+should never travel to a server. `dnas wallet hd` is the stateless helper the TUI
+and GUI use (a blank line mints a fresh phrase; nothing is written):
+
+```sh
+echo "" | dnas wallet hd -n 5           # new phrase + its first 5 addresses
+echo "<phrase>" | dnas wallet hd -n 5   # restore: the same 5 addresses
+```
+
+(`POST /wallet/hd` still exists for compatibility but needs the API token and
+answers 403 on a node without one.)
+
+A running node exposes the address derivations that hold no secret as HTTP
+helpers:
 
 ```sh
 # derive a multisig address
-curl -s -X POST localhost:8080/multisig/address \
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/multisig/address \
   -d '{"threshold":2,"pubkeys":["<pk1>","<pk2>","<pk3>"]}'
-
-# generate a new HD wallet (omit "mnemonic") or restore one, listing addresses
-curl -s -X POST localhost:8080/wallet/hd -d '{"count":5}'
-curl -s -X POST localhost:8080/wallet/hd -d '{"mnemonic":"<phrase>","count":5}'
 ```
 
 ## 3. Send a payment
@@ -181,7 +211,7 @@ dnas> mempool list                                 # pending transactions, with 
 **Over the HTTP API** (amounts in base units), signed by the node's wallet:
 
 ```sh
-curl -s -X POST localhost:8080/send \
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/send \
   -d '{"to":"dnas...","amount":300000000,"fee":10000000}'
 ```
 
@@ -192,6 +222,14 @@ Optional fields on `/send`:
 - `"memo": "..."` — attach a short note (≤256 bytes).
 - `"nonce": <n>` — override the auto nonce; **fee-bump** a stuck tx by resending
   at its nonce with a higher fee (replace-by-fee).
+
+Send an `Idempotency-Key` header to make a retry safe: if the reply was lost, the
+same request with the same key returns the first answer instead of paying again.
+
+```sh
+curl -s -H 'Content-Type: application/json' -H 'Idempotency-Key: order-1234' \
+  -X POST localhost:8080/send -d '{"to":"dnas...","amount":300000000,"fee":10000000}'
+```
 
 Fees are priced **per byte** and have two layers. Every block carries a
 **consensus base fee** (EIP-1559 style): each transaction must pay at least
@@ -223,7 +261,14 @@ curl -s localhost:8080/supply                   # minted / burned / circulating 
 curl -s localhost:8080/peers                    # connected peers
 curl -s localhost:8080/estimatefee              # recommended fee (base fee + tip)
 curl -s localhost:8080/stateproof/dnas...       # proof of an address's balance vs the state root
-curl -sN localhost:8080/events                  # live stream (SSE): new blocks / reorgs / txs
+curl -sN localhost:8080/events                  # live stream (SSE): new blocks / reorgs / txs / paid
+curl -sN 'localhost:8080/events?type=tx&address=dnas...'  # only txs touching one address
+curl -sN -H 'Last-Event-ID: 41' localhost:8080/events      # resume: replay what came after id 41
+curl -s 'localhost:8080/mempool?limit=50'       # list endpoints page: ?from= ?limit= ?last=
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/invoice \
+  -d '{"amount":250000000,"memo":"tea"}'        # payment request; a "paid" event fires on /events
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/rpc \
+  -d '{"jsonrpc":"2.0","method":"get_info","id":1}'   # JSON-RPC 2.0 (rpc.discover lists methods)
 ```
 
 ## 5. Form a network
@@ -234,7 +279,7 @@ give every node the same `-netkey`. Each node needs its own ports and data dir:
 
 ```sh
 mkdir -p ~/dnas-b && cd ~/dnas-b
-dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine
+dnas node -listen :3001 -api 127.0.0.1:8081 -peers localhost:3000 -mine
 ```
 
 The two nodes authenticate (encrypted, identity-signed handshake), sync
@@ -397,7 +442,7 @@ dnas spv -api localhost:8080 wallet -key lw.json sendmany \
 Or over the API, with the node's own wallet signing:
 
 ```sh
-curl -sX POST localhost:8080/send -d '{"outputs":[
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/send -d '{"outputs":[
   {"to":"dnas<addr1>","amount":150000000},
   {"to":"dnas<addr2>","amount":25000000}],"fee":1000000}'
 ```
@@ -540,9 +585,9 @@ peer handshake. A testnet signature is not valid on mainnet, and two nodes on
 different networks hang up on each other instead of failing to converge forever.
 
 ```sh
-dnas node -network testnet -api :8080 -mine    # a throwaway public-style chain
-dnas node -network regtest -api :8081          # local, blocks on demand
-dnas node -api :8082                           # mainnet (the default)
+dnas node -network testnet -api 127.0.0.1:8080 -mine    # a throwaway public-style chain
+dnas node -network regtest -api 127.0.0.1:8081          # local, blocks on demand
+dnas node -api 127.0.0.1:8082                           # mainnet (the default)
 curl -s localhost:8080/info | grep network
 ```
 
@@ -557,8 +602,8 @@ defaults to an isolated network key, and accepts block timestamps up to 24 h
 ahead (mainnet allows 120 s), so a burst of generated blocks is not refused:
 
 ```sh
-dnas node -regtest -api :8080 &
-curl -s -X POST localhost:8080/generate -d '{"n":10}'   # mine 10 blocks instantly (at most 10000 per call)
+dnas node -regtest -api 127.0.0.1:8080 &
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/generate -d '{"n":10}'   # mine 10 blocks instantly (at most 10000 per call)
 ```
 
 ## 8d2. External mining (with long polling and shares)
@@ -567,7 +612,7 @@ Mining is decoupled from the node — point a separate miner at its API. The min
 fetches a block template, finds the winning nonce locally, and submits the block:
 
 ```sh
-dnas node -api :8080 &                       # a node that doesn't mine itself
+dnas node -api 127.0.0.1:8080 &                       # a node that doesn't mine itself
 dnas miner -api localhost:8080 -address <your-address>          # mine continuously
 dnas miner -api localhost:8080 -address <your-address> -once    # mine one block
 ```
@@ -618,9 +663,9 @@ on mainnet by definition: the network's parameters, not a flag, decide whether a
 faucet may exist.
 
 ```sh
-dnas node -network testnet -api :8080 -mine -faucet &
+dnas node -network testnet -api 127.0.0.1:8080 -mine -faucet &
 dnas faucet -api localhost:8080 -address <your-address>
-# or: curl -s -X POST localhost:8080/faucet -d '{"address":"dnas..."}'
+# or: curl -s -H 'Content-Type: application/json' -X POST localhost:8080/faucet -d '{"address":"dnas..."}'
 ```
 
 One payout per address and per requesting client per cooldown (`-faucetcooldown`,
@@ -637,7 +682,7 @@ holding no coin at all can therefore make its first payment. It is a consensus
 change, so it activates at a height:
 
 ```sh
-dnas node -api :8080 -mine -upgrades feesponsor:0 &
+dnas node -api 127.0.0.1:8080 -mine -upgrades feesponsor:0 &
 
 # the sender builds and signs it, naming who will pay the fee
 dnas sponsor request -api localhost:8080 -key broke.json \
@@ -660,7 +705,7 @@ you must wait out the delay — long enough for the offline cold key to move the
 coin somewhere safe.
 
 ```sh
-dnas node -api :8080 -mine -upgrades vault:0 &
+dnas node -api 127.0.0.1:8080 -mine -upgrades vault:0 &
 dnas wallet new -o hot.json  && dnas wallet pubkey -o hot.json    # HOT_PUB
 dnas wallet new -o cold.json && dnas wallet pubkey -o cold.json   # COLD_PUB
 
@@ -682,7 +727,7 @@ touched it (as sender, recipient, or fee payer), so a wallet or explorer does no
 have to reconstruct history from compact filters:
 
 ```sh
-dnas node -api :8080 -mine -addrindex &
+dnas node -api 127.0.0.1:8080 -mine -addrindex &
 curl -s 'localhost:8080/address/<addr>/history?limit=20'
 curl -s localhost:8080/mempool/stats          # what the pending queue is paying, by fee rate
 ```
@@ -771,7 +816,7 @@ A service that wants to be *called* instead — a shop backend, a bot, a cron jo
 gives the node a URL:
 
 ```sh
-dnas node -webhook https://shop.example/dnas-hook -api :8080 &
+dnas node -webhook https://shop.example/dnas-hook -api 127.0.0.1:8080 &
 curl -s localhost:8080/webhooks     # sent / failed / dropped / queued
 ```
 
@@ -790,7 +835,7 @@ Everything needed to validate the next block is the account state, the headers,
 and the last few bodies:
 
 ```sh
-dnas node -prune 1000 -api :8080 &      # keep 1000 recent bodies
+dnas node -prune 1000 -api 127.0.0.1:8080 &      # keep 1000 recent bodies
 curl -s localhost:8080/info | jq '{pruned, body_height, store}'
 ```
 
@@ -841,7 +886,7 @@ longer serve them. If the node must keep serving history — an explorer, an
 archive, a node backing a wallet service — offload instead:
 
 ```sh
-dnas node -offload 1000 -api :8080 &    # 1000 recent bodies in memory, the rest in chain.db
+dnas node -offload 1000 -api 127.0.0.1:8080 &    # 1000 recent bodies in memory, the rest in chain.db
 curl -s localhost:8080/info | jq '{body_height, offload}'
 ```
 
@@ -884,7 +929,7 @@ its wallet key for both would hand every peer the address holding its coin.
 The identity therefore lives in its own file, created on first run:
 
 ```sh
-dnas node -api :8080 -mine          # creates nodekey.json beside chain.db
+dnas node -api 127.0.0.1:8080 -mine          # creates nodekey.json beside chain.db
 dnas wallet address -o nodekey.json # a different address from the wallet's
 dnas node -nodekey /secure/id.json  # or put it where you like
 ```
@@ -1135,7 +1180,7 @@ cannot tell you), `DnasWebhookEventsDropped`.
 ## 8d21. Running a mining pool (Stratum)
 
 ```sh
-dnas node -api :8080 -stratum :3333 -mine=false
+dnas node -api 127.0.0.1:8080 -stratum :3333 -mine=false
 ```
 
 Miners connect over one long TCP connection and are pushed a fresh job the moment
@@ -1383,17 +1428,25 @@ Bob must close before that height. `channel status` warns him as it approaches.
 
 ## 8f. Lock down the API
 
-By default the API is fully open (a localhost toy). Set a token to require it on
-the **write** endpoints (`/send`, `/tx`, `/mine`, `/generate`, `/submitblock`, `/faucet`, …);
-reads stay open (except `/audit`, which is O(ledger)), and all bundled clients
-send it automatically from the same env var:
+By default the API listens on **loopback only** with no token, and refuses
+browser cross-site writes and foreign Host names. To reach it from another
+machine, set a token: it is then required on the **write** endpoints (`/send`,
+`/tx`, `/mine`, `/generate`, `/submitblock`, `/faucet`, `/invoice`, …); reads stay
+open (except `/audit`, which is O(ledger)), and all bundled clients send it
+automatically from the same env var. A public bind without a token is refused
+unless you pass `-insecure`:
 
 ```sh
 export DNAS_API_TOKEN='a-long-random-secret'
-dnas node -api :8080 -mine
-curl -s -H "Authorization: Bearer $DNAS_API_TOKEN" \
-  -X POST localhost:8080/mine -d '{"on":false}'
+dnas node -api 0.0.0.0:8080 -api-allowed-hosts node.example.org \
+  -tls-cert cert.pem -tls-key key.pem -mine
+curl -s -H "Authorization: Bearer $DNAS_API_TOKEN" -H 'Content-Type: application/json' \
+  -X POST https://node.example.org:8080/mine -d '{"on":false}'
 ```
+
+Without `-tls-cert` the token travels in the clear; the node warns about that.
+The web explorer asks for the token (kept in the tab's `sessionStorage`) and keeps
+its Send button disabled until it has one.
 
 ## 9. Desktop / terminal clients
 

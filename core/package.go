@@ -393,7 +393,9 @@ func (m *Mempool) effectiveRatesLocked() map[string]float64 {
 		// excluded from the LIMITS: for pricing, a run that pays well behind a
 		// cheap head is exactly the case CPFP exists to serve.
 		for d := range m.packagePricingSetLocked(h, tx) {
-			fees += m.txs[d].Fee
+			// Saturating: a wrapped sum would price a package as nearly free —
+			// or make a junk package look like the best-paying one.
+			fees = addSat(fees, m.txs[d].Fee)
 			size += sizes[d]
 		}
 		pkg := own

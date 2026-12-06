@@ -232,13 +232,34 @@ type walletFile struct {
 	Address string `json:"address"` // informational only
 }
 
+// Wipe overwrites the private key in memory. Go gives no guarantee that no
+// other copy exists (the GC may have moved it, a string may have held its hex),
+// so this is damage limitation, not a promise: it shortens the time a key sits
+// in a core dump or a swapped page. The wallet cannot sign afterwards.
+func (w *Wallet) Wipe() {
+	if w == nil {
+		return
+	}
+	zero(w.priv)
+}
+
+// zero overwrites b.
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 // Save writes the wallet's seed to disk with owner-only permissions.
 func (w *Wallet) Save(path string) error {
-	wf := walletFile{Seed: hex.EncodeToString(w.priv.Seed()), Address: w.Address()}
+	seed := w.priv.Seed()
+	defer zero(seed)
+	wf := walletFile{Seed: hex.EncodeToString(seed), Address: w.Address()}
 	data, err := json.MarshalIndent(wf, "", "  ")
 	if err != nil {
 		return err
 	}
+	defer zero(data)
 	// Atomically, and always 0600: os.WriteFile truncates the only copy of a key
 	// before writing it (a crash mid-write loses the wallet) and keeps an
 	// existing file's looser mode.
@@ -251,6 +272,23 @@ func Load(path string) (*Wallet, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parsePlain(data)
+}
+
+// ParseKeyFile opens a key file's CONTENTS, encrypted or not, without touching
+// the disk — what a backup check needs to prove a bundled key opens without
+// restoring it anywhere. An encrypted file needs its passphrase.
+func ParseKeyFile(data []byte, passphrase string) (*Wallet, error) {
+	if isEncryptedWalletFile(data) {
+		if passphrase == "" {
+			return nil, errors.New("this key file is encrypted; its passphrase is needed to open it")
+		}
+		return parseEncrypted(data, passphrase)
+	}
+	return parsePlain(append([]byte(nil), data...))
+}
+
+func parsePlain(data []byte) (*Wallet, error) {
 	var wf walletFile
 	if err := json.Unmarshal(data, &wf); err != nil {
 		return nil, err
@@ -270,7 +308,25 @@ func Load(path string) (*Wallet, error) {
 		return nil, errors.New("bad seed length")
 	}
 	priv := ed25519.NewKeyFromSeed(seed)
+	zero(seed)
+	zero(data)
 	return &Wallet{priv: priv, pub: priv.Public().(ed25519.PublicKey)}, nil
+}
+
+// IsEncryptedFile reports whether the key file at path is passphrase-encrypted
+// and, if so, how many KDF iterations it was written with — so a caller can
+// tell whether to ask for a passphrase before trying, and can suggest
+// re-encrypting a file written under an older, cheaper setting.
+func IsEncryptedFile(path string) (encrypted bool, iterations int, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, 0, err
+	}
+	var probe encryptedWalletFile
+	if json.Unmarshal(data, &probe) != nil || probe.Ciphertext == "" || probe.Salt == "" {
+		return false, 0, nil
+	}
+	return true, probe.Iterations, nil
 }
 
 // isEncryptedWalletFile reports whether these bytes look like a file written by
@@ -300,7 +356,25 @@ func LoadOrCreate(path string) (*Wallet, bool, error) {
 	return w, true, nil
 }
 
-const walletKDFIterations = 200_000
+// KDFIterations is the PBKDF2-HMAC-SHA256 work factor new encrypted files are
+// written with: OWASP's 2023 recommendation for that hash. It used to be
+// 200,000, and files written then still open — the count is stored in each file
+// and decryption uses it — but `dnas wallet passphrase` rewrites one under this.
+//
+// Why not argon2id: it is memory-hard, which PBKDF2 is not, and it is the better
+// KDF. It also lives in golang.org/x/crypto, and every module in this workspace
+// builds from the standard library alone — the reproducible-build check and the
+// hermetic e2e image both depend on that. The `kdf` field in the file is what a
+// later switch would key on, so it stays possible without breaking old files.
+const KDFIterations = 600_000
+
+// walletKDFIterations is what this build writes.
+var walletKDFIterations = KDFIterations
+
+// maxKDFIterations bounds what a file on disk may demand. The count is read
+// from the file, so without a cap a crafted key file could make opening it take
+// hours.
+const maxKDFIterations = 10_000_000
 
 type encryptedWalletFile struct {
 	Version    int    `json:"version"`
@@ -313,10 +387,14 @@ type encryptedWalletFile struct {
 }
 
 func walletCipher(passphrase string, salt []byte, iterations int) (cipher.AEAD, error) {
+	if iterations < 1 || iterations > maxKDFIterations {
+		return nil, fmt.Errorf("unreasonable KDF iteration count %d in key file", iterations)
+	}
 	key, err := pbkdf2.Key(sha256.New, passphrase, salt, iterations, 32)
 	if err != nil {
 		return nil, err
 	}
+	defer zero(key) // the cipher keeps its own expanded schedule
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -340,7 +418,9 @@ func (w *Wallet) SaveEncrypted(path, passphrase string) error {
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
-	ct := gcm.Seal(nil, nonce, w.priv.Seed(), nil)
+	seed := w.priv.Seed()
+	ct := gcm.Seal(nil, nonce, seed, nil)
+	zero(seed)
 	ewf := encryptedWalletFile{
 		Version:    1,
 		KDF:        "pbkdf2-sha256",
@@ -366,6 +446,10 @@ func LoadEncrypted(path, passphrase string) (*Wallet, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseEncrypted(data, passphrase)
+}
+
+func parseEncrypted(data []byte, passphrase string) (*Wallet, error) {
 	var ewf encryptedWalletFile
 	if err := json.Unmarshal(data, &ewf); err != nil {
 		return nil, err
@@ -395,6 +479,7 @@ func LoadEncrypted(path, passphrase string) (*Wallet, error) {
 	if err != nil {
 		return nil, errors.New("cannot decrypt wallet (wrong passphrase or corrupt file)")
 	}
+	defer zero(seed)
 	if len(seed) != ed25519.SeedSize {
 		return nil, errors.New("bad seed length")
 	}

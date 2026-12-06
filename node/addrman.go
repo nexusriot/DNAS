@@ -69,6 +69,20 @@ type addrEntry struct {
 	LastTry  time.Time `json:"last_try,omitempty"`
 	LastOK   time.Time `json:"last_ok,omitempty"`
 	Added    time.Time `json:"added"`
+	// Seen is when gossip last vouched for the address (version-3 address
+	// gossip carries a timestamp), and Caps what it advertised there.
+	Seen time.Time `json:"seen,omitempty"`
+	Caps []string  `json:"caps,omitempty"`
+}
+
+// lastKnownGood is the freshest evidence we have that addr is a live node:
+// our own successful handshake, or the timestamp gossip gave it.
+func (e *addrEntry) lastKnownGood() time.Time {
+	t := e.LastOK
+	if e.Seen.After(t) {
+		t = e.Seen
+	}
+	return t
 }
 
 // addrman holds the known-address tables and the live outbound accounting.
@@ -141,6 +155,29 @@ func (a *addrman) Add(addr, source string) bool {
 	return true
 }
 
+// AddSeen is Add for timestamped (version-3) gossip: a new address is added,
+// and a known one has its last-seen time and capabilities refreshed — the
+// gossip timestamp is never allowed to move backwards or into the future.
+func (a *addrman) AddSeen(addr, source string, seen time.Time, caps []string) bool {
+	added := a.Add(addr, source)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[addr]
+	if e == nil {
+		return added
+	}
+	if now := a.now(); seen.After(now) {
+		seen = now
+	}
+	if seen.After(e.Seen) {
+		e.Seen = seen
+	}
+	if len(caps) > 0 {
+		e.Caps = append([]string(nil), caps...)
+	}
+	return added
+}
+
 // Good marks an address as having completed a handshake: it moves to the tried
 // table and its failure count resets.
 func (a *addrman) Good(addr string) {
@@ -184,7 +221,11 @@ func (a *addrman) Failed(addr string) {
 	if e.Tried {
 		limit = maxTriedDialFailures
 	}
-	if e.Attempts >= limit {
+	// An operator-configured peer is never retired: the operator named it, and
+	// it is what the node falls back on when gossip has been poisoned. Its dial
+	// loop still gives the slot back after repeated failures; the next refill
+	// picks it again.
+	if e.Attempts >= limit && e.Source != "config" {
 		delete(a.entries, addr)
 	}
 }
@@ -380,6 +421,25 @@ func (a *addrman) Restore(entries []addrEntry) {
 		e.Group = addrGroup(e.Addr)
 		a.entries[e.Addr] = &e
 	}
+}
+
+// gossipSample returns up to n entries to tell a peer about, freshest first,
+// skipping addresses that have failed since they last worked.
+func (a *addrman) gossipSample(n int) []addrEntry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]addrEntry, 0, min(n, len(a.entries)))
+	for _, e := range a.entries {
+		if e.Attempts > 0 && !e.Tried {
+			continue
+		}
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].lastKnownGood().After(out[j].lastKnownGood()) })
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
 }
 
 // isLoopbackAddr reports whether addr is on the loopback interface.

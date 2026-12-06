@@ -9,6 +9,319 @@ rather than written at the time.
 
 It is still a learning project, not money. Do not point it at the internet.
 
+## 0.6.0 — unreleased
+
+A public testnet (seeds, DNS seeding, a hosted proof-of-work faucet and the
+scripts to run one), windowed and scored block download, an adversarial soak,
+the fixes from the ANALYSIS.md review, and what a two-host run and the
+benchmarks found in them.
+
+### core
+
+- **The state-trie cache no longer evicts the live trie, so block commits stay
+  incremental as the ledger grows.** Every block wrote new versions of the
+  nodes on the paths it changed. The cache's plain LRU then treated the old
+  versions those blocks replaced as recently used, and the live nodes deep in
+  the ledger that no recent block had read as stale. It evicted the live nodes
+  first, and the next block that reached one missed and rebuilt the root from
+  the whole ledger. With the default 250k-node cache, a 10k-account ledger
+  touching 20 accounts per block fell back on 39% of blocks (~350 ms each). Past
+  ~18k accounts it got worse: the rebuild itself copied every intermediate
+  version it wrote (about 5.8× the live trie) into the cache, evicting the trie
+  it had just built, so from then on every block was a full rebuild. Now each
+  commit tells the cache which nodes it replaced, those go first, and a rebuild
+  copies only the finished trie. `BenchmarkAddBlock/txs=100` at 200 iterations
+  (a ~20k-account ledger) went from 89 ms to 6.7 ms per block, and
+  `TestLiveTrieStaysCachedUnderChurn` holds a churning ledger in a cache far
+  smaller than its history with no fallback at all. Found by running the
+  benchmarks at a larger iteration count: `BenchmarkStateCommitIncremental`
+  uses an unbounded store, so it could never see eviction.
+- **Full rebuilds are counted**: `Blockchain.TrieRebuilds`, exported as
+  `dnas_trie_rebuilds_total` alongside the new `dnas_trie_cache_nodes` gauge.
+  The `DnasTrieCacheThrashing` alert
+  ([scripts/monitoring/prometheus-alerts.yml](scripts/monitoring/prometheus-alerts.yml))
+  fires on a sustained stream of them, which means the live trie has outgrown
+  the cache (`-triecache`).
+
+- **A block range overlapping blocks the node already holds no longer causes a
+  self-reorg.** `ReorgFrom` skips the leading blocks the chain already has at
+  the same heights. Found in the two-host run: a `getblocks` answer arriving
+  after compact relay had moved the tip made the node disconnect up to five of
+  its own blocks and reconnect identical copies, recording each as a reorg in
+  `/reorgs` and pushing their transactions back through the mempool.
+- **Name operations from a non-owner are refused at admission.** A renew,
+  transfer or release from an address that neither holds the name nor has it
+  queued to it used to be admitted, skipped by block selection forever, and
+  hold the sender's nonce so every later transaction from them failed.
+- **Mempool fee overflow fixed.** The per-sponsor fee total and package fee sums
+  use checked/saturating adds, and admission refuses any `Fee` (or coin
+  `Amount+Fee`) above `core.MaxMoney`. A fee near 2^64 used to wrap a sponsor's
+  total, be admitted, survive `Reconcile` and push honest payments out of a full
+  pool.
+- **`Reconcile` keeps CPFP children.** It now counts confirmed spendable balance
+  plus pending credit (admission's rule) and iterates to a fixed point, so a
+  block that leaves a parent out no longer evicts the child spending it.
+- **`filterfeepayer` consensus upgrade** (`core.UpgradeFilterFeePayer`): compact
+  filters include each transaction's fee payer from the activation height, so a
+  sponsoring light client is no longer told a block that debited it is
+  "provably absent" of its address. Height-gated because filters are committed.
+- **Cold-body read failures are errors.** `core.ErrBodyUnavailable`;
+  `BlocksRange` stops at the first unreadable body; new `BlocksRangeErr` and
+  `FindTxProofErr` (with `ErrTxNotFound`, `ErrPrunedBody`); `FindTxProof` never
+  returns `Found` without a proof; `BlockBodyAt` surfaces the error; `Save`
+  refuses pruned or unreadable bodies instead of writing an unreplayable file.
+- **`Save` streams**, fsyncs file and directory, and no longer holds the chain
+  read lock for the whole export.
+- **`assetsupply` consensus upgrade** (`core.UpgradeAssetSupply`): an asset's
+  TOTAL supply is committed in the state root (a reserved supply record),
+  mints are capped by the total rather than only the issuer's holding, and a new
+  `seal` asset operation (`core.AssetOpSeal`) gives up minting permanently.
+  `Blockchain.AssetSupply(id)`. Pre-upgrade assets keep the old rule.
+- **`Mempool.PendingView(addr)`**: per-address pending debits (including
+  sponsored fees), pending credits, next nonce and projected balance.
+- **`Mempool.SelectTemplate`**: block-template selection from one consistent
+  chain read (one read lock for the whole selection), returning the parent,
+  base fee and bits it chose against. `Select` uses it.
+- **Fast-sync checks difficulty in the library.** `NewFromSnapshotWithBodies`
+  and `CreateFromSnapshot` run `ValidateHeaderDifficulty`.
+- **Disk-state hardening.** Record lengths in the account file are bounded
+  (64 MiB per record and the data region) so a corrupt file cannot force a
+  4 GiB allocation; `Blockchain.StateFlushStatus()` exposes flush failures that
+  were previously discarded.
+- Documented the mempool → chain lock order.
+
+### api / cmd / wallet
+
+- **OpenAPI document version 1.1.0** (was 1.0.0): additive changes only,
+  namely `GET /faucet/challenge`, the faucet's proof-of-work fields, and per-peer
+  download rate and window in `/peers`. A client generated against 1.0.0 keeps
+  working.
+
+- **A faucet that survives being public.** A payout now clears a per-recipient
+  cooldown, a per-requester cooldown keyed by IPv4 /24 or IPv6 /48 (it was the
+  exact IP), a hashcash proof of work bound to the recipient and to a single-use,
+  HMAC-authenticated, ten-minute challenge (`GET /faucet/challenge`;
+  `-faucetpow`, 20 bits by default on testnet, none on regtest, reported as
+  `faucet_pow_bits` in `/info`), and a global hourly budget (`-faucetbudget`,
+  600 DNAS by default on testnet). Cooldown and budget refusals carry
+  `Retry-After`. `dnas faucet` fetches and solves the challenge itself.
+- **`-faucetlisten ADDR`: a hosted faucet.** A separate public server with only
+  `/` (a self-contained page that solves the proof of work in the browser),
+  `/faucet/challenge`, `/faucet` and `/info`; no token needed, the main API's
+  JSON-only, same-origin, body-size and rate rules kept, and refused without
+  `-faucet` (so never on mainnet). The wallet API stays on loopback.
+- **Seeds.** `-seeds host:port,…` gives static fallback seeds, and a network can
+  carry built-in `Seeds`/`DNSSeeds` (empty in the source tree;
+  `core.SetNetworkSeeds` sets them). Both are consulted only while the node is
+  short of addresses, enter the addrman as plain `new` entries, and the built-in
+  ones are ignored whenever `-peers` or `-dnsseeds` is given.
+- **`scripts/testnet/`** (`deploy.sh`, `status.sh`, `teardown.sh`) stands up a
+  two-seed public testnet on one host as hardened systemd services, and
+  **`scripts/remote-e2e.sh HOST`** is the two-host end-to-end check used for the
+  VPS rounds, now in the repo. See [TESTNET.md](TESTNET.md).
+
+- `GET /pending/{address}`: the mempool's view of one address (queued debits,
+  sponsored fees, pending credit, projected balance, next nonce).
+- `/proof/{hash}` and `/chain` say why a body cannot be served: 410 for a
+  pruned body, 503 for a failed read of an offloaded one, 404 otherwise.
+- `/health` reports the disk-state flush status and turns unhealthy while
+  flushes keep failing; `/metrics` adds `dnas_state_flush_*` and the node-wide
+  P2P counters (`dnas_p2p_*`, `dnas_ban*`).
+
+- **BREAKING: the API listens on `127.0.0.1:8080` by default** (was `:8080`, every
+  interface). A non-loopback `-api` is refused at startup unless
+  `DNAS_API_TOKEN` is set or `-insecure` is passed — before, anyone who could
+  reach the port could spend the node's wallet through `/send`.
+- **BREAKING: write requests must be `Content-Type: application/json`** (415
+  otherwise) and are refused (403) when `Origin` is another site or
+  `Sec-Fetch-Site` is not `same-origin`/`none`. `curl -d` without
+  `-H 'Content-Type: application/json'` no longer works. Stops a web page from
+  POSTing to a local node without a CORS preflight.
+- **BREAKING: DNS-rebinding protection.** Every request's `Host` must be a
+  loopback name, an IP literal, or a name given with the new
+  `-api-allowed-hosts` (`*` disables the check).
+- **BREAKING: `POST /wallet/hd` requires the token and answers 403 on a node
+  without one.** The TUI and GUI no longer send mnemonics to the node; they
+  derive locally through the new stateless `dnas wallet hd` (phrase on stdin).
+- **BREAKING: new key files are encrypted by default.** The passphrase comes
+  from `DNAS_WALLET_PASSPHRASE` or a no-echo terminal prompt; with neither,
+  creating a key file is refused unless `DNAS_WALLET_PLAINTEXT=1`,
+  `dnas node -plaintext-wallet` or `dnas wallet -plaintext` opts out. Existing
+  plaintext files keep opening. Services must put the passphrase in their
+  environment file.
+- Wallet KDF raised to PBKDF2-HMAC-SHA256 × 600,000 for new files; files written
+  under 200,000 still decrypt (the count is read from the file, capped at 10M),
+  and opening one prints how to re-encrypt. Key material is zeroed after use
+  where Go allows (`Wallet.Wipe`, `HDWallet.Wipe`). argon2id was not adopted: it
+  would be the workspace's first non-stdlib dependency.
+- `dnas node -tls-cert/-tls-key` serve the API over HTTPS.
+- `/events`: monotonic `id:` on every event, `Last-Event-ID` (or `?since=`)
+  replay from a 1024-event ring, an explicit `gap` event when the ring no longer
+  holds what was missed, and `?type=` / `?address=` filters.
+- Paging (`?from=`/`?limit=`/`?last=`, total in `X-Total-Count`) on `/mempool`
+  (now sorted by hash), `/names`, `/assets` and `/asset/{id}` holders (with
+  `holders_total`; `held` still sums every holder).
+- `Idempotency-Key` on `POST /send` and `POST /tx`: a retry with the same key
+  replays the first answer for 24h (4096 keys max); the same key with another
+  body is 422, one still in flight is 409.
+- `POST /invoice` / `GET /invoice/{id}`: node-side payment requests, settled
+  when a block pays the address at least the amount, announced by a `paid`
+  event on `/events`. In memory only.
+- `POST /rpc`: JSON-RPC 2.0 over the route table (method = OpenAPI operationId,
+  `rpc.discover`, batches ≤ 20); documented in `/openapi.json`.
+- `/info` reports `api_auth`. The explorer sends writes as JSON with an
+  `Authorization` header from a token kept in `sessionStorage`, disables Send
+  until one is entered when auth is on, updates live from `/events` (polling
+  only as a fallback), and gained a fee-rate histogram, a names list, paged
+  mempool/assets, and address history when `-addrindex` is on.
+- `dnas backup verify`: decrypts a bundle and opens every key in it, writing
+  nothing.
+- Watch-only export v2: `dnas spv wallet -key K export` signs the address list
+  and records a birth height; `import` verifies the signature and refuses
+  altered files. v1 files still import.
+- Escrow, invoice, anchor, multisig and sponsor files are written atomically
+  (temp + fsync + rename) at 0600 instead of `os.WriteFile` at 0644.
+
+### node
+
+- **Windowed, scored block download** (`node/blocksched.go`). Peers are scored
+  on delivered blocks/s and asked for windows sized to their rate; missing
+  ranges are found as gaps (so short answers, departed peers and retired
+  requests are re-asked immediately) and the one blocking the tip goes to the
+  fastest idle peer; a range running well behind its peer's rate is re-asked of
+  a faster peer, and the slow peer's request is retired without a ban once
+  filled. Lookahead is capped at what the orphan pool can buffer — asking one
+  peer for more than its per-peer orphan allowance used to drop the excess on
+  arrival and re-request it in a tight loop. Headers now trigger the scheduler
+  directly instead of waiting for the next 2 s tick, and the next windows go out
+  as each batch lands. New `/peers` fields `dl_blocks_per_sec`, `dl_window`;
+  new metrics `dnas_sync_block_requests`, `dnas_sync_steals`,
+  `dnas_sync_retired`, `dnas_sync_stalls`, `dnas_sync_orphans`.
+- **A block batch overlapping the tip is an extension, not a fork.** Held
+  blocks are trimmed from the front of a `blocks` answer (and of a header batch
+  before bodies are requested). Over a WAN link nearly every batch used to take
+  the fork path and log "connected out-of-order blocks".
+- **Peers can no longer plant local addresses.** A hello or gossiped address
+  is kept only if it is reachable at least as widely as the peer that sent it,
+  so an internet peer cannot make a node dial its own loopback, LAN or
+  link-local services (found in the two-host run: the VPS node kept dialing
+  the remote peer's advertised `127.0.0.1` listen address on its own host).
+- Out-of-order blocks connected through the fork path on a slow link are
+  logged as "connected out-of-order blocks", not "reorged onto fork"; the
+  reorg history was already unaffected.
+- **Protocol version 3, negotiated down.** Each connection speaks the highest
+  common version (`min(ours, theirs)`); every v3 addition is sent only to a peer
+  that negotiated 3, so version-2 nodes keep working. New: `notfound`, `reject`,
+  `sendheaders`, `feefilter` messages; `getdata` by hash (a reorg no longer makes
+  a height request ambiguous); ping/pong nonces; timestamped address gossip with
+  capabilities (`Addrs`); new capabilities `blocks` (serves block bodies) and
+  `client` (light client — never assigned block ranges).
+- Outbound dials use `net.DialTimeout` (10s); a dial loop that fails 6 times in
+  a row ends and frees its outbound slot; nothing is dialed straight from
+  `MsgPeers` gossip any more — gossip only feeds the addrman, and dials come
+  from `addrman.Select`. Operator-configured peers are never retired.
+- Bans: reaching the threshold now disconnects the peer; scores decay (10
+  points/hour); bans expire after 24h; the ban table and `bans.json` are capped
+  at 4096 entries (LRU); IPv6 is keyed by /64 (`Unban` accepts a raw IPv6
+  address). `bans.json` now stores timestamps; the old map format still loads.
+- `connectedTo` no longer trusts the self-claimed `MsgHello` address: outbound
+  uses the dialed address, inbound the remote address (or the hello address only
+  when it names the connection's own IP).
+- Best height is tracked per peer, raised only by header batches that validate
+  including the expected difficulty, or by blocks that connect, and dropped when
+  the peer disconnects. A bare `inv` or a self-easy block no longer leaves the
+  node "behind" forever.
+- `getmempool` excludes Dandelion++ stem-phase transactions and is answered once
+  per connection; `gettx` does not serve stem transactions either.
+- Per-peer bounded send queue (1024) with a dedicated writer goroutine; a peer
+  whose queue fills is dropped, and relay never waits on a slow peer.
+- Block answers must match the outstanding request (start at its `from`, stay
+  within its `to`); unsolicited batches are ignored.
+- Orphan pool admits only blocks named by a validated header, with a per-peer
+  cap of one batch.
+- Transaction requests remember every announcer and move to the next on timeout,
+  `notfound` or disconnect.
+- Per-peer upload byte budget (4 MiB/s, 64 MiB burst) for `getblocks`,
+  `getdata`, `gettx` and `getmempool`.
+- One session per identity, with a deterministic tie-break for simultaneous
+  dials. The dial loop whose session lost the tie-break stops and gives its
+  outbound slot back, instead of re-handshaking a peer it already holds every
+  few minutes for the life of the node.
+- Per-peer metrics in `/peers` (`best_height`, `serves_blocks`, bytes and
+  messages in/out by type, `ping_ms`/`min_ping_ms`, `send_queue`,
+  `upload_bytes`, `fee_filter`) and node-wide `Node.P2PStats()` (totals, queue
+  and misbehaviour drops, duplicate sessions, upload, rejects, ban-table stats).
+- Stratum: the job template is built once per tip change and shared across
+  sessions, not rebuilt for every connection.
+- Stratum: `mining.subscribe` is required before authorize/submit; one
+  successful `mining.authorize` per session; repeated failed authorizations
+  disconnect.
+- Stratum: per-session submit rate limit (5/s, burst 20; error 26); a sustained
+  flood disconnects.
+- Stratum: the 30s refresh re-checks the tip and pushes a clean job when a
+  tip-change event was missed.
+- Webhooks: a bounded queue and delivery goroutine per URL, so one dead receiver
+  no longer stalls the others.
+- Webhooks: optional HMAC-SHA256 signing (`X-DNAS-Timestamp`,
+  `X-DNAS-Signature: sha256=…` over `timestamp.body`) via the new
+  `-webhooksecret` flag or `DNAS_WEBHOOK_SECRET`; new `node.SignWebhook` /
+  `node.VerifyWebhook` helpers.
+
+### CI / testing
+
+- **The e2e suite no longer leaks its binary.** `TestMain` ended in
+  `os.Exit(m.Run())`, which skips cleanup, so every run left a ~13 MB
+  `dnas-e2e-bin*` directory in the temp dir (45 of them, 583 MB, in a day of
+  runs; it filled a disk).
+- **`scripts/bench.sh`** passes `-timeout` (`BENCHTIMEOUT`, default `60m`):
+  the full set ran past `go test`'s 10-minute default on a busy machine, and
+  on a one-vCPU host `BenchmarkSelectReference` alone takes far longer. Results
+  now print as each benchmark finishes instead of all at the end.
+- **`scripts/remote-e2e.sh`** checks that the remote's P2P port is reachable
+  before part B. A host firewall dropping it (ufw on a stock VPS) used to show
+  up ~20 minutes later as a dozen unrelated peering, sync and relay failures;
+  now it stops in seconds and names the port to open.
+- **`.gitignore`**: `cmd/dnas/dnas` (what `go build` writes inside
+  `cmd/dnas`; a 14 MB copy had been committed on this branch), agent worktrees
+  under `.claude/worktrees/`, Serena's `.serena/`, and `remote-e2e-*/` output.
+
+- **Adversarial soak** (`node/soak_test.go`): honest nodes plus a withholding
+  miner, a slow/stalling body server and a spammer under random mining,
+  partitions, latency jitter and node churn; asserts reconvergence, every
+  bounded structure within bounds, the spammer scored, and no goroutines left
+  after shutdown. A short run is part of the normal suite; `DNAS_SOAK=<dur>`
+  for a long one, `DNAS_SOAK_SEED` to replay. Nightly workflow `soak.yml`
+  runs 45 minutes. `TestSimSyncAroundSlowAndStallingPeers` checks a fresh node
+  catches up 600 blocks around a slow and a stalling peer.
+
+- **Nightly fuzzing.** `make fuzz` ([scripts/fuzz.sh](scripts/fuzz.sh))
+  enumerates every fuzz target in `core` and `wallet` with `go test -list` and
+  runs each with `-fuzz=^Name$ -fuzztime $FUZZTIME`;
+  [.github/workflows/fuzz.yml](.github/workflows/fuzz.yml) runs it nightly and
+  uploads any crashing input. A 10-second and a 60-second pass over all 14
+  targets found nothing.
+- **Static checks.** `make lint` runs golangci-lint v2 (govet, staticcheck,
+  ineffassign, unused; [.golangci.yml](.golangci.yml)) and `make vulncheck`
+  runs govulncheck per module; both gate CI. The findings that predate the
+  linter are excluded by path and message so new instances still fail: unused
+  helpers in `api/ratelimit.go`, `core/addrlog.go`, `core/codec.go`,
+  `core/hexbytes.go`, `core/offload.go`, `core/storecodec.go`, `node/node.go`,
+  `node/wirebuf.go` and `tui/`, and an always-false `b > 255` on a byte in
+  `wallet/bech32.go`. errcheck stays off for now (~60 unchecked results).
+- **CI runs what it never did:** `make bench-check` (4x threshold on a shared
+  runner), `make verify-reproducible`, and the GUI tests under PyQt6 with
+  `QT_QPA_PLATFORM=offscreen` ([gui/requirements-ci.txt](gui/requirements-ci.txt)).
+  gofmt now covers `e2e/` as well.
+- **Pinned actions.** Every GitHub Action is pinned by full commit SHA (tag in
+  a comment); [.github/dependabot.yml](.github/dependabot.yml) proposes updates
+  for the actions, every Go module directory, and the GUI's pip requirement.
+- **End-to-end tests for the contract flows:** `TestHTLCClaimAndRefund`,
+  `TestAssetForCoinSwap`, `TestNameServiceLifecycle`, `TestScriptSpendEndToEnd`,
+  `TestChannelCloseEndToEnd` and `TestChannelRefundAfterExpiry`. One behaviour
+  they surfaced: a name operation the sender cannot perform (a transfer of a
+  name someone else holds) is admitted to the mempool and then never selected,
+  so it sits there holding the sender's nonce until it expires or is replaced.
+
 ## 0.5.0 — unreleased
 
 Identity pinning and the light-client tip cross-check, and what a multi-node

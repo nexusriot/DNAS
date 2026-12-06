@@ -66,10 +66,18 @@ func (n *Node) loadState() {
 		newCount, triedCount := n.addrs.Size()
 		Infof("restored known addresses", "new", newCount, "tried", triedCount)
 	}
-	var bans map[string]int
+	// bans.json is a list of timestamped entries; a file written before ban
+	// scores decayed is a bare key -> score map, and still loads.
+	var bans []persistedBan
 	if readJSONFile(n.statePath(bansFile), &bans) == nil && len(bans) > 0 {
-		n.bans.restore(bans)
+		n.bans.restorePersisted(bans)
 		Infof("restored ban scores", "count", len(bans))
+	} else {
+		var legacy map[string]int
+		if readJSONFile(n.statePath(bansFile), &legacy) == nil && len(legacy) > 0 {
+			n.bans.restore(legacy)
+			Infof("restored ban scores", "count", len(legacy))
+		}
 	}
 	var pool poolState
 	if readJSONFile(n.statePath(sharesFile), &pool) == nil {
@@ -120,7 +128,7 @@ func (n *Node) saveState() {
 	}
 	writeJSONFile(n.statePath(peersFile), n.book.all())
 	writeJSONFile(n.statePath(addrsFile), n.addrs.Snapshot())
-	writeJSONFile(n.statePath(bansFile), n.bans.snapshot())
+	writeJSONFile(n.statePath(bansFile), n.bans.persist())
 	writeJSONFile(n.statePath(mempoolFile), n.mempool.All())
 	writeJSONFile(n.statePath(sharesFile), n.shares.snapshot())
 	writeJSONFile(n.statePath(poolFile), n.window.snapshot())

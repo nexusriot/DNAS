@@ -33,8 +33,9 @@ each defence assumes, and what is explicitly out of scope, see
 - **Ownership by signature.** An address is `dnas` + `hex(sha256(pubkey)[:20] ‖
   checksum)`. Only the holder of the Ed25519 private key can sign a transaction
   that spends from it, and the checksum makes a mistyped recipient fail
-  validation instead of burning coins. Key files can be passphrase-encrypted at
-  rest (PBKDF2 + AES-256-GCM) via `DNAS_WALLET_PASSPHRASE`, and a wallet can be
+  validation instead of burning coins. New key files are passphrase-encrypted
+  at rest by default (PBKDF2-HMAC-SHA256 × 600k + AES-256-GCM; the passphrase
+  from `DNAS_WALLET_PASSPHRASE` or a terminal prompt), and a wallet can be
   backed up as a **BIP39 mnemonic** that deterministically derives many **HD**
   addresses.
 - **Outbound peer selection that resists eclipse.** A node keeps tried/new
@@ -248,9 +249,13 @@ each defence assumes, and what is explicitly out of scope, see
   address's records alone without holding the chain lock.
 - **A faucet for throwaway networks.** `POST /faucet {"address":…}` (or
   `dnas faucet`) pays out of the node's wallet on testnet or regtest, rate-limited
-  per address and per client. It is impossible on mainnet by definition rather
-  than by policy — the network's parameters decide whether a faucet may exist at
-  all, so no flag can turn a real chain into a free one.
+  per address and per client network (/24, /48), priced with a small proof of work
+  (`GET /faucet/challenge`; on by default on testnet) and capped by an hourly
+  budget. `-faucetlisten` serves it as a public web page on its own listener while
+  the wallet API stays on loopback — see [TESTNET.md](TESTNET.md). It is
+  impossible on mainnet by definition rather than by policy — the network's
+  parameters decide whether a faucet may exist at all, so no flag can turn a real
+  chain into a free one.
 - **Bounded reads, and a light client that stays light.** `/chain`, `/headers`,
   `/cfilters` and `/cfheaders` are paged (`?from=&limit=`) rather than serializing
   the whole chain into one response, and `dnas spv` keeps its **verified headers
@@ -414,11 +419,16 @@ each defence assumes, and what is explicitly out of scope, see
   and restores them on the next start, so a graceful restart resumes warm (bans
   no longer reset). The chain itself remains authoritative and re-syncs from
   peers regardless.
-- **Optional API auth.** Setting `DNAS_API_TOKEN` locks every mutating endpoint
-  (`/send`, `/tx`, `/mine`, `/generate`, `/submitblock`, … — the 🔒 rows under
-  HTTP API) behind an `Authorization: Bearer <token>` header (constant-time
-  compared); read endpoints stay open, except the O(ledger) `/audit`. Unset, the API is fully open — the localhost/toy default. All
-  bundled clients send the token when the env var is set.
+- **API safe by default.** The API binds to `127.0.0.1:8080`; a non-loopback
+  bind is refused unless `DNAS_API_TOKEN` is set (or `-insecure`). Writes need
+  `Content-Type: application/json` and a same-origin or non-browser caller (no
+  CSRF from a web page), every request's `Host` must be loopback, an IP literal
+  or listed in `-api-allowed-hosts` (no DNS rebinding), and `-tls-cert`/`-tls-key`
+  serve HTTPS. With `DNAS_API_TOKEN` set every mutating endpoint (`/send`, `/tx`,
+  `/mine`, `/generate`, `/submitblock`, … — the 🔒 rows under HTTP API) needs an
+  `Authorization: Bearer <token>` header (constant-time compared); read
+  endpoints stay open, except the O(ledger) `/audit`. All bundled clients send
+  the token when the env var is set.
 
 ## Layout
 
@@ -444,7 +454,7 @@ benchmarks/         the recorded performance baseline (scripts/bench.sh compares
 api/wasmdist/       the browser verification bundle — BUILD ARTIFACTS, gitignored (`make wasm`)
 scripts/            demos: demo.sh (three-node network), htlc-demo.sh, swap-demo.sh
                     packaging: build.sh (cross-compiled tarballs), build-deb.sh
-                    checks: bench.sh (performance), verify-reproducible.sh
+                    checks: bench.sh (performance), verify-reproducible.sh, fuzz.sh
                     version.sh (the version a build stamps)
 ```
 
@@ -475,6 +485,9 @@ make e2e-docker     # the same suite, hermetically, in a container (needs only D
 make dist           # cross-compiled release tarballs (linux/amd64 + arm64) → dist/
 make deb            # .deb packages (amd64 + arm64) → dist/
 make verify-reproducible   # build the release twice and check the artifacts match
+make fuzz           # run every fuzz target for FUZZTIME each (default 30s; FUZZTIME=10s for a smoke run)
+make lint           # golangci-lint across every Go module (config: .golangci.yml)
+make vulncheck      # govulncheck per module (known vulnerabilities reachable from the code)
 make install        # install dnas + dnas-tui to /usr/local/bin (PREFIX overridable)
 make help           # list all targets
 ```
@@ -496,6 +509,20 @@ go test  -race ./api/... ./cmd/... ./core/... ./node/... ./wallet/...
 # just the binary
 go build -o dnas ./cmd/dnas
 ```
+
+### What CI runs
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml), on every push and pull
+request: gofmt, `make vet`, `make build`, `make test-race`, `make test-upgrades`,
+`make lint` + `make vulncheck`, `make bench-check` (with a looser 4x threshold
+for a shared runner), `make verify-reproducible`, the GUI tests under PyQt6 with
+`QT_QPA_PLATFORM=offscreen`, and `make e2e-docker`. A tag additionally builds the
+release artifacts once all of those pass.
+[.github/workflows/fuzz.yml](.github/workflows/fuzz.yml) fuzzes every target
+nightly (2 minutes each; dispatch it by hand for a longer budget) and uploads any
+crashing input. Every action is pinned by commit SHA, and Dependabot
+([.github/dependabot.yml](.github/dependabot.yml)) proposes the bumps for the
+actions, every Go module and the GUI's CI requirement.
 
 ### Cross-compiling & Debian packages
 
@@ -527,19 +554,24 @@ client. `dnas version` prints the stamped build version.
 ## Run a node
 
 ```sh
-# creates wallet.json and chain.db in the current dir if missing
-go run ./cmd/dnas node -listen :3000 -api :8080 -mine
+# creates wallet.json (ENCRYPTED: asks for a passphrase) and chain.db if missing;
+# the API is on 127.0.0.1:8080
+go run ./cmd/dnas node -listen :3000 -mine
 
-# encrypt the wallet at rest (also honored by `dnas wallet new/address`)
+# no terminal (a script, a service)? give the passphrase in the environment...
 export DNAS_WALLET_PASSPHRASE='correct horse battery staple'
+# ...or opt out of encryption explicitly for a throwaway node
+DNAS_WALLET_PLAINTEXT=1 go run ./cmd/dnas node -regtest
 
-# require a bearer token on write endpoints (/send, /tx, /mine, …); reads stay open (bar /audit)
+# require a bearer token on write endpoints (/send, /tx, /mine, …); reads stay open (bar /audit).
+# A token is REQUIRED to serve the API beyond loopback (or pass -insecure).
 export DNAS_API_TOKEN='a-long-random-secret'
+go run ./cmd/dnas node -api 0.0.0.0:8080 -api-allowed-hosts node.lan -tls-cert c.pem -tls-key k.pem
 ```
 
 ```sh
 # serve pool miners (Stratum-shaped; per-miner difficulty, PPLNS payouts)
-go run ./cmd/dnas node -api :8080 -stratum :3333
+go run ./cmd/dnas node -api 127.0.0.1:8080 -stratum :3333
 
 # put a rule change to a miner vote instead of a hand-configured flag day
 go run ./cmd/dnas node -deployments uniquecoinbase:0:1000:5000:144:108 -signalbits 0
@@ -562,6 +594,7 @@ free.
 | `-api`       | `:8080`        | HTTP API address                               |
 | `-peers`     | —              | comma-separated seed peer addresses; `<pubkey>@host:port` pins the identity the peer must prove |
 | `-dnsseeds`  | —              | DNS seed hostnames (`host` or `host:port`) to bootstrap from when short of peers |
+| `-seeds`     | network's      | static `host:port` seeds to fall back on when short of addresses (the network's built-in list applies only with no `-peers`/`-dnsseeds`) |
 | `-wallet`    | `wallet.json`  | wallet key file (created if missing)           |
 | `-db`        | `chain.db`     | append-only blockchain store file              |
 | `-netkey`    | — (open)       | pre-shared key for a **private** net; empty = open/permissionless |
@@ -583,7 +616,10 @@ free.
 | `-audit`     | `0`            | re-derive and verify the ledger every N blocks (0 = never; see `GET /audit`) |
 | `-faucet`    | off            | hand out coin via `POST /faucet` (testnet/regtest only)        |
 | `-faucetamount` | `10`        | faucet payout in DNAS                                          |
-| `-faucetcooldown` | `60`      | seconds between faucet payouts to one address or requester     |
+| `-faucetcooldown` | `60`      | seconds between faucet payouts to one address or requester network (/24, /48) |
+| `-faucetpow` | network's      | proof-of-work bits a faucet request must carry (20 on testnet, 0 on regtest; `-1` = off) |
+| `-faucetbudget` | network's   | most the faucet pays per hour across everyone, in DNAS (600 on testnet; `unlimited`) |
+| `-faucetlisten` | —           | serve a **public** faucet page + API (`/`, `/faucet`, `/faucet/challenge`, `/info` only) on this address, with no token; needs `-faucet` |
 | `-sharefactor` | `256`        | how many times easier a mining share is than a block           |
 | `-nodekey`   | `nodekey.json` beside `-db` | network identity key file — **not** the wallet |
 | `-loglevel`  | `info`         | `error`, `warn`, `info` or `debug`                             |
@@ -592,7 +628,7 @@ free.
 | `-dandelion` | on             | relay new transactions via Dandelion++ stem/fluff (origin privacy) |
 | `-checkpoints` | —            | finality checkpoints, comma-separated `height:hash` pairs |
 | `-emptyinterval` | `0`          | seconds the miner idles before minting an EMPTY block (0 = one target block time, currently 60s) |
-| `-upgrades`  | —              | consensus upgrade activations, comma-separated `name:height` pairs (known: `dustlimit`, `multioutput`, `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`, `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`, `bytebasefee`, `canonicalwitness`) |
+| `-upgrades`  | —              | consensus upgrade activations, comma-separated `name:height` pairs (known: `dustlimit`, `multioutput`, `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`, `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`, `bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply`) |
 | `-deployments` | —            | BIP9 miner votes, comma-separated `name:bit:start:timeout:window:threshold` |
 | `-signalbits` | —             | version bits this node's miner signals, comma-separated (e.g. `0,2`) |
 | `-stratum`   | —              | listen for pool miners on this address (e.g. `:3333`); empty disables it |
@@ -619,7 +655,7 @@ dnas> help | quit
 A second node on the same machine just needs distinct ports and a peer:
 
 ```sh
-go run ./cmd/dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine \
+go run ./cmd/dnas node -listen :3001 -api 127.0.0.1:8081 -peers localhost:3000 -mine \
   -wallet w2.json -db chain2.db
 ```
 
@@ -631,9 +667,9 @@ go run ./cmd/dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine \
 | GET    | `/chain`          | block bodies, paged: `?from=HEIGHT&limit=N`, or `?last=N` for the newest N |
 | GET    | `/balance/{addr}` | balance (raw + formatted)                                     |
 | GET    | `/account/{addr}` | balance (raw + formatted), nonce, and any native-asset balances |
-| GET    | `/assets`         | every asset the chain has issued (`?ticker=X` to filter)      |
-| GET    | `/asset/{id}`     | one asset: ticker, issuer, supply, and who holds it            |
-| GET    | `/mempool`        | pending transactions                                          |
+| GET    | `/assets`         | assets the chain has issued (`?ticker=X` to filter), paged    |
+| GET    | `/asset/{id}`     | one asset: ticker, issuer, supply, and who holds it (holders paged, `holders_total`) |
+| GET    | `/mempool`        | pending transactions, sorted by hash and paged (`?from=`/`?limit=`/`?last=`; total in `X-Total-Count`) |
 | GET    | `/mempool/stats`  | the pending queue's fee-rate distribution (min / median / max + buckets) |
 | GET    | `/tx/{txhash}`    | one transaction, confirmed (block + confirmations) or pending |
 | GET    | `/supply`         | coin supply: minted, burned, circulating, conservation check  |
@@ -672,20 +708,26 @@ go run ./cmd/dnas node -listen :3001 -api :8081 -peers localhost:3000 -mine \
 | GET    | `/cfilters`       | compact block filters, paged (light-client scan)              |
 | GET    | `/cfilter/{index}`| one block's compact filter; **410** when the body is pruned (an empty filter would falsely prove absence) |
 | GET    | `/cfheaders`      | the filter-header chain, paged (BIP157-style); **410** below a fast-synced node's snapshot |
-| GET    | `/events`         | Server-Sent Events stream of new blocks / reorgs / mempool txs |
+| GET    | `/events`         | Server-Sent Events: blocks / reorgs / mempool txs / paid invoices, each with a monotonic `id:`; `Last-Event-ID` or `?since=` replays from a 1024-event ring, a `gap` event reports what could not be; `?type=` and `?address=` filter |
 | GET    | `/metrics`        | Prometheus-format node metrics: height, difficulty, mempool depth/bytes, peers, fees, plus reorgs, orphans, ban scores, hashrate, block intervals, supply, tip age, webhook delivery, and the address manager's eclipse-resistance signals (67 series) |
 | GET    | `/webhooks`       | webhook delivery counters (sent / failed / dropped / queued)  |
-| POST   | `/send` 🔒        | `{"to","amount","fee","expiry"?,"lock_until"?,"memo"?,"nonce"?}` — signed by the node wallet |
-| POST   | `/tx` 🔒          | submit a fully-signed transaction (plain / multisig / HTLC / vault / fee-sponsored) |
+| POST   | `/send` 🔒        | `{"to","amount","fee","expiry"?,"lock_until"?,"memo"?,"nonce"?}` — signed by the node wallet; `Idempotency-Key` header makes a retry safe |
+| POST   | `/tx` 🔒          | submit a fully-signed transaction (plain / multisig / HTLC / vault / fee-sponsored); honours `Idempotency-Key` |
+| POST   | `/invoice` 🔒     | `{"amount","address"?,"memo"?,"expires_in"?}` → a payment request with a `dnas:` URI; a `paid` event fires on `/events` when a block pays it |
+| GET    | `/invoice/{id}`   | one payment request: `pending` / `paid` (with tx, height, confirmations) / `expired` |
+| POST   | `/rpc`            | JSON-RPC 2.0 over this table: method = OpenAPI operationId (`get_info`, `post_send`, …), `rpc.discover` lists them; each needs the token exactly when its route does |
 | POST   | `/mine` 🔒        | `{"on":bool}` — toggle mining at runtime                      |
 | POST   | `/generate` 🔒    | `{"n":N}` — regtest only: mine N blocks on demand (at most 10000 per request) |
-| POST   | `/faucet` 🔒      | `{"address":"…"}` — testnet/regtest only: pay out of the node's wallet |
+| POST   | `/faucet` 🔒      | `{"address":"…","challenge"?,"nonce"?}` — testnet/regtest only: pay out of the node's wallet; the challenge/nonce are the proof of work when one is required |
+| GET    | `/faucet/challenge` | `{challenge, bits, expires}` — find `nonce` with `sha256(challenge+address+nonce)` having `bits` leading zero bits |
 | POST   | `/multisig/address` | `{"threshold","pubkeys":[…]}` → M-of-N multisig address (stateless helper) |
 | POST   | `/htlc/address`   | `{"hash","recipient","sender","timeout"}` → HTLC address (stateless helper) |
 | POST   | `/vault/address`  | `{"hot","cold","unlock"}` → time-delayed vault address (stateless helper) |
-| POST   | `/wallet/hd`      | `{"mnemonic"?,"passphrase"?,"count"?}` → BIP39 mnemonic + derived HD addresses (stateless helper) |
+| POST   | `/wallet/hd` 🔒   | **deprecated**: `{"mnemonic"?,"passphrase"?,"count"?}` → BIP39 mnemonic + HD addresses. 403 on a node with no token — derive locally with `dnas wallet hd` instead |
 
 🔒 = requires `Authorization: Bearer $DNAS_API_TOKEN` when that env var is set (otherwise open).
+Every POST must be `Content-Type: application/json`, and a browser request from
+another origin is refused (403).
 
 Every request is rate-limited per client IP (a token bucket, `-apirate`/
 `-apiburst`, generous enough that a person clicking around the explorer never
@@ -708,7 +750,7 @@ accepts optional `expiry`/`lock_until` heights and a `memo`.
 
 ```sh
 curl -s localhost:8080/info
-curl -s -X POST localhost:8080/send -d '{"to":"dnas...","amount":300000000,"fee":10000000}'
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/send -d '{"to":"dnas...","amount":300000000,"fee":10000000}'
 
 # follow one transaction from submission to confirmation (same endpoint for both)
 curl -s localhost:8080/tx/<txhash>
@@ -721,7 +763,7 @@ curl -s localhost:8080/header/<index>
 curl -sN localhost:8080/events
 
 # if the node is locked down with DNAS_API_TOKEN, writes need the token
-curl -s -H "Authorization: Bearer $DNAS_API_TOKEN" -X POST localhost:8080/mine -d '{"on":true}'
+curl -s -H "Authorization: Bearer $DNAS_API_TOKEN" -H 'Content-Type: application/json' -X POST localhost:8080/mine -d '{"on":true}'
 ```
 
 ### Command-line light client & contracts
@@ -746,7 +788,7 @@ dnas fastsync -api localhost:8080 -db fast/chain.db && dnas node -db fast/chain.
 
 # a regtest node mines on demand instead of waiting on the block interval
 dnas node -regtest -api localhost:8080 &
-curl -s -X POST localhost:8080/generate -d '{"n":10}'   # mine 10 blocks instantly
+curl -s -H 'Content-Type: application/json' -X POST localhost:8080/generate -d '{"n":10}'   # mine 10 blocks instantly
 
 dnas wallet pubkey -o alice.json               # print a wallet's public key (to build multisig/HTLC/vault)
 dnas htlc new                                  # mint a preimage + its hash for a swap
@@ -853,6 +895,7 @@ DNAS_WALLET_PASSPHRASE=old dnas wallet passphrase -o wallet.json
 dnas backup save -o bundle.json         # encrypted; DNAS_BACKUP_PASSPHRASE
 dnas backup list    -in bundle.json
 dnas backup restore -in bundle.json -d ./restored
+dnas backup verify  -in bundle.json     # rehearse a restore: open every key, write nothing
 
 # read a transaction before agreeing to it: fee rate, height window, who signed
 dnas tx inspect -in spend.json          # or -hash <txhash>
@@ -931,13 +974,16 @@ Every node serves a self-contained web explorer at its API root — just open th
 API address in a browser:
 
 ```sh
-go run ./cmd/dnas node -api :8080 -mine   # then visit http://localhost:8080/
+go run ./cmd/dnas node -api 127.0.0.1:8080 -mine   # then visit http://localhost:8080/
 ```
 
-It shows live chain status, recent blocks (click to expand their transactions),
-the mempool, the assets the chain has issued, what this node can and cannot
+It shows live chain status (pushed over `/events`, not polled), recent blocks
+(click to expand their transactions), the mempool with a fee-rate histogram, the
+assets and names the chain holds, address history when `-addrindex` is on, what
+this node can and cannot
 serve (readiness, hashrate, reorgs, whether it prunes), and the node wallet with
-a send form. One search box takes whatever identifier you have — a height, a
+a send form — which, on a node with `DNAS_API_TOKEN`, asks for the token (kept in
+the tab's `sessionStorage` only) and stays disabled until it has one. One search box takes whatever identifier you have — a height, a
 block hash, a transaction hash or an address — and works out which it is.
 
 It also acts as a **light client**: paste a transaction hash and it fetches the
@@ -1055,8 +1101,10 @@ asset.
 - Fee sponsorship makes a transaction depend on an account the sender does not
   control: a sponsor that spends its balance elsewhere invalidates the
   sponsorships it has outstanding, which are dropped at the next block.
-- The faucet's per-address/per-IP cooldown is a speed bump, not a defence — which
-  is why the *network parameters*, not a flag, decide whether one may exist.
+- The faucet's limits — per-address and per-/24 cooldowns, a proof of work per
+  request and an hourly budget — bound how fast it can be drained, not whether.
+  The coin is worthless, and the *network parameters*, not a flag, decide
+  whether a faucet may exist at all.
 - Pruning (`-prune`) bounds disk as well as memory: the log is compacted to match
   the pruned chain and a verified state snapshot is written beside it to restart
   from. Two honest limits remain. Pruned heights keep a header-only record — the

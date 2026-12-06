@@ -84,6 +84,9 @@ func dialLight(addr string, psk []byte, caps []string) (*lightSession, error) {
 	if pinned != "" && !strings.EqualFold(peer.PubKey, pinned) {
 		return nil, fmt.Errorf("%s: identity %s does not match the pinned %s", hostport, short(peer.PubKey), short(pinned))
 	}
+	// A light client says so (CapClient), and does not claim CapServesBlocks:
+	// a node then never assigns it a block range it could only stall on.
+	caps = append(append([]string(nil), caps...), CapClient)
 	if err := w.Encode(Message{
 		Type: MsgVersion, Version: ProtocolVersion, Caps: caps,
 		Network: core.NetworkName(), Time: time.Now().Unix(),
@@ -105,6 +108,7 @@ func dialLight(addr string, psk []byte, caps []string) (*lightSession, error) {
 	if peerNet != core.NetworkName() {
 		return nil, fmt.Errorf("%s is on %s, this client is on %s", hostport, peerNet, core.NetworkName())
 	}
+	ver.Version = min(ver.Version, ProtocolVersion) // highest common version
 	w.useBinary(ver.Version)
 	ok = true
 	return &lightSession{addr: hostport, conn: conn, sc: sc, r: r, w: w, ver: ver}, nil

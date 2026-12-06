@@ -1,0 +1,5 @@
+# What CI installs to run the GUI tests (the gui job in
+# .github/workflows/ci.yml). The GUI itself needs only PyQt6; everything else is
+# the standard library. Pinned so Dependabot proposes upgrades as PRs instead of
+# CI silently picking up a new release.
+PyQt6==6.12.1

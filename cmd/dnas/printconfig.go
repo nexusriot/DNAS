@@ -22,39 +22,41 @@ import (
 
 // effectiveConfig is the resolved settings, in the order an operator reads them.
 type effectiveConfig struct {
-	Network     string
-	Listen      string
-	Advertise   string
-	API         string
-	Peers       []string
-	DNSSeeds    []string
-	NetKey      string
-	MaxPeers    int
-	Wallet      string
-	DB          string
-	DiskState   string
-	NodeKey     string
-	Mine        bool
-	Regtest     bool
-	Dandelion   bool
-	AddrIndex   bool
-	Faucet      bool
-	ShareFactor int
-	MempoolMax  int
-	MinRelayFee int
-	APIRate     int
-	APIBurst    int
-	Prune       int
-	Offload     int
-	Webhooks    []string
-	LogLevel    string
-	LogJSON     bool
-	Checkpoints []string
-	Upgrades    []string
-	Deployments []string
-	SignalBits  string
-	Stratum     string
-	APIAuth     bool
+	Network      string
+	Listen       string
+	Advertise    string
+	API          string
+	Peers        []string
+	DNSSeeds     []string
+	Seeds        []string
+	NetKey       string
+	MaxPeers     int
+	Wallet       string
+	DB           string
+	DiskState    string
+	NodeKey      string
+	Mine         bool
+	Regtest      bool
+	Dandelion    bool
+	AddrIndex    bool
+	Faucet       bool
+	FaucetListen string
+	ShareFactor  int
+	MempoolMax   int
+	MinRelayFee  int
+	APIRate      int
+	APIBurst     int
+	Prune        int
+	Offload      int
+	Webhooks     []string
+	LogLevel     string
+	LogJSON      bool
+	Checkpoints  []string
+	Upgrades     []string
+	Deployments  []string
+	SignalBits   string
+	Stratum      string
+	APIAuth      bool
 }
 
 func printEffectiveConfig(c effectiveConfig) {
@@ -87,6 +89,7 @@ func printEffectiveConfig(c effectiveConfig) {
 	row("api", c.API)
 	row("peers", list(c.Peers))
 	row("dnsseeds", list(c.DNSSeeds))
+	row("seeds", list(c.Seeds))
 	row("netkey", netkey)
 	row("maxpeers", c.MaxPeers)
 	fmt.Println()
@@ -104,6 +107,9 @@ func printEffectiveConfig(c effectiveConfig) {
 	row("dandelion", c.Dandelion)
 	row("addrindex", c.AddrIndex)
 	row("faucet", c.Faucet)
+	if c.FaucetListen != "" {
+		row("faucetlisten", c.FaucetListen)
+	}
 	row("sharefactor", shareFactor)
 	row("mempool", c.MempoolMax)
 	row("minrelayfee", fmt.Sprintf("%d /byte", c.MinRelayFee))

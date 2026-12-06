@@ -106,11 +106,19 @@ sections matter most for "toy → real".
   authoritative: the account file is rebuilt by replay on every start, so a
   crash cannot double-apply it.
 
+  Since then: every length read from the file is bounded (a 64 MiB per-record
+  cap and the data region, so a corrupt prefix is an error rather than a 4 GiB
+  allocation), and a failing flush is reported (`Blockchain.StateFlushStatus`)
+  instead of discarded.
+
   What remains: (a) the restart replay is O(chain) — a tip marker in the file
-  header would let a clean restart skip it; (b) `Lookup` has no error return,
+  header would let a clean restart skip it, but the replay also rebuilds the
+  undo logs, transaction index, filter-header chain and history accumulator, so
+  the marker alone is not enough (deferred); (b) `Lookup` has no error return,
   so a read error on the file panics rather than being something a caller can
   handle; (c) memory is still the default, and `-diskstate` has not been benchmarked
-  against a large ledger.
+  against a large ledger; (d) `StateFlushStatus` is not yet wired into `/health`
+  and `/metrics`.
 - ~~**`[M]` Prune the STORE, not just memory.**~~ **Done.** `-prune` bounded a
   node's resident size while the file kept every original record, so a pruning
   node still paid full disk for history it had discarded and still replayed all
@@ -338,6 +346,27 @@ sections matter most for "toy → real".
   by ASN**. Two ranges can share an operator, so this raises the cost of an
   eclipse rather than settling it. Real ASN diversity needs routing data this
   project has no business shipping.
+- ~~**`[M]` P2P hardening pass (code analysis, Tier 0 #7–#11 and Tier 1 #1–#10).**~~
+  **Done.** Bounded dials (`net.DialTimeout`) and dial loops that give up and
+  free their slot; gossip feeds only the addrman and dials come from
+  `addrman.Select`; bans disconnect, decay, expire, are LRU-capped and key IPv6
+  by /64; `connectedTo` no longer trusts the hello address; per-peer best height
+  raised only by headers at the expected difficulty, dropped on disconnect;
+  `getmempool` hides Dandelion stem transactions and is answered once per
+  connection; a per-peer send queue with its own writer; block answers matched
+  to requests; orphan pool gated on validated headers with a per-peer cap; a
+  per-transaction announcer list with retry; protocol version 3
+  (`notfound`, `reject`, `getdata` by hash, `sendheaders`, `feefilter`, ping
+  nonces, timestamped address gossip, `blocks`/`client` capabilities) with
+  highest-common-version negotiation, so version-2 peers keep working; a
+  per-peer upload byte budget; one session per identity; per-peer metrics in
+  `/peers` and `Node.P2PStats()`. See DESIGN §11.
+
+  Still open from that pass: wiring `Node.P2PStats()` (bytes/messages by type,
+  queue drops, misbehaviour drops, ban-table size/evictions) into `/metrics`
+  as Prometheus series — the data is in `node`, the API exposes per-peer
+  counters through `/peers` today; and a node-side `sendheaders` request (the
+  node prefers compact relay and only honours it).
 - **`[M]` Authenticated / Tor-friendly transport.** *Peer-key pinning is done*
   (`<pubkey>@host:port` in `-peers`, for nodes and light clients). The rest — an
   onion transport and NAT traversal — would widen reach without giving up the
@@ -353,12 +382,19 @@ sections matter most for "toy → real".
   system clock is never touched. A standing offset over a minute is logged at
   WARN with the fix, because the adjustment keeps the node on the chain while the
   machine still needs correcting.
-- **`[M]` Windowed, scored block download.** Ranged requests are now tracked,
-  timed out and spread across a few peers, with out-of-order arrivals buffered
-  ([node/sync.go](node/sync.go)) — but the window is fixed, peers are not scored on
-  throughput, and a range that times out is not re-requested from a *specific*
-  better peer. A proper scheduler (per-peer speed, adaptive window, re-assignment)
-  would make catch-up on a long chain predictable rather than merely unstuck.
+- ~~**`[M]` Windowed, scored block download.**~~ **Done.** Ranged requests were
+  tracked, timed out and spread across a few peers, but the window was fixed,
+  peers were asked in map order however slow they had been, and a range was only
+  re-asked once its peer had timed out and been banned — so the slowest peer set
+  the pace and a slow-but-honest one was punished for it.
+  [node/blocksched.go](node/blocksched.go) scores each peer on delivered
+  blocks/s, sizes its window to that rate, finds missing ranges as gaps (short
+  answers and departed peers are re-asked at once), gives the range blocking the
+  tip to the fastest idle peer, and steals it from a peer running well behind
+  its own rate — retiring the slow request without a ban once the range is
+  filled. Lookahead is capped at what the orphan pool can hold. A fresh node now
+  catches up 600 blocks around a slow and a stalling peer in about 4 s in the
+  simulator; before the cap, the same run re-requested one range in a loop.
 - ~~**`[S]` Bound P2P and HTTP request sizes.**~~ **Done.** A peer frame could be
   up to 64 MiB whatever it carried, so a peer could announce a 64 MiB `ping` and
   the reader would allocate 64 MiB to find out it was a ping — nothing is
@@ -441,15 +477,31 @@ sections matter most for "toy → real".
   issuer by reproducing the id — one hash, computed from data the transaction
   itself carries.
 
+  **Total supply is committed** from the `assetsupply` upgrade
+  ([core/assetsupply.go](core/assetsupply.go)): a supply record in the state
+  root caps the asset's TOTAL (not only the issuer's holding) and an issuer can
+  `seal` an asset to give up minting for good. Assets issued before the upgrade
+  keep the holding-only rule.
+
   What is still open: FREEZE, which needs per-holder state committed in the state
-  root and is the least defensible of the three anyway, and paying fees in an
-  asset, which is a much deeper change to fee accounting and conservation.
+  root and is the least defensible of the three anyway, paying fees in an
+  asset, which is a much deeper change to fee accounting and conservation, and
+  a fixed-supply flag ON the issuance (today: issue, then seal).
 - **`[L]` Confidential amounts / stealth addresses.** Amounts and parties are fully
   public; Dandelion++ only hides a tx's *origin* at relay time. Pedersen-commitment
   confidential amounts plus one-time stealth addresses would add real on-chain
   privacy.
 
 ## 4. Mempool & fee policy
+
+- ~~**`[S]` Mempool money-range and reconcile fixes.**~~ **Done.** Fees above
+  `MaxMoney` are refused and sponsor/package totals can no longer wrap;
+  `Reconcile` uses admission's balance-plus-pending-credit rule to a fixed
+  point, so CPFP children survive a block that skips their parent;
+  `Mempool.PendingView` gives the per-address pending debits/credits; and
+  `Select` reads the chain under one lock (`SelectTemplate`). Open: wiring
+  `PendingView` into an API route, and building the node's template from
+  `SelectTemplate` rather than separate tip/base-fee/bits reads.
 
 - ~~**`[M]` Package relay + CPFP + ancestor/descendant limits.**~~ **Done.**
   ([core/package.go](core/package.go).) A recipient can now spend coin a queued
@@ -584,7 +636,29 @@ sections matter most for "toy → real".
 - **`[M]` PSBT-style partial signatures as a FORMAT.** `dnas multisig` and
   `dnas sponsor` pass a transaction between signers as a JSON envelope carrying
   the network it is for, which works and is not interoperable with anything: a
-  documented, versioned partial-signature encoding would be.
+  documented, versioned partial-signature encoding would be. Do it before
+  hardware-wallet support, which would otherwise have to speak the JSON.
+- **`[L]` FROST threshold Ed25519 (deferred).** M-of-N signing that looks like
+  a single key on chain — smaller and more private than the on-chain multisig
+  script, and a natural fit for an Ed25519 chain with no xpubs. Needs a careful
+  two-round signing protocol with nonce commitments; not started.
+- **`[L]` Multiple named wallets per node (deferred).** One node, several
+  wallets, each with its own API token — which also retires the single shared
+  token as the only authorization the API has. Today a node has exactly one
+  wallet and the token is all-or-nothing.
+- **`[S]` argon2id for key files.** *PBKDF2 is at 600k rounds.* New key files
+  are encrypted by default and written with PBKDF2-HMAC-SHA256 at OWASP's 600,000
+  rounds (older files keep opening at whatever count they record). argon2id is
+  memory-hard and better, but lives in `golang.org/x/crypto`, and every module
+  here builds from the standard library alone; the file's `kdf` field is what a
+  switch would key on.
+- ~~**`[S]` Seeds over the API.**~~ **Done.** The TUI and GUI derive HD addresses
+  locally through `dnas wallet hd` (phrase on stdin), and `POST /wallet/hd` is
+  token-only and 403 on a node without one.
+- ~~**`[M]` Watch-only export with provenance.**~~ **Done.** `dnas spv wallet
+  -key K export` signs the address list (labels and a birth height included) with
+  a domain-separated message signature; `import` verifies it and refuses a file
+  whose addresses were altered.
 - ~~**`[S]` `dnas:` URIs in the clients.**~~ **Done.** The format now round-trips:
   `core.BuildPaymentURI`/`core.ParsePaymentURI` ([core/uri.go](core/uri.go)) are
   the canonical pair (the address is checksum-validated on parse, so a URI that
@@ -661,8 +735,22 @@ sections matter most for "toy → real".
   than `/snapshot`, and even the cost-weighted limiter's 30-token charge lets a
   client run one every second and a half at the default rate.
 
-- **`[M]` JSON-RPC 2.0 interface.** The HTTP API is REST; a bitcoind-style JSON-RPC
-  surface eases integration with existing tooling and block explorers.
+- ~~**`[M]` JSON-RPC 2.0 interface.**~~ **Done.** `POST /rpc` dispatches each
+  call to the SAME handler its REST route uses — method names are the OpenAPI
+  operationIds, `rpc.discover` lists them, batches are capped at 20 — so the two
+  surfaces cannot disagree about shape or auth.
+- ~~**`[S]` Safe API defaults.**~~ **Done.** Loopback bind by default; a public
+  bind without a token is refused unless `-insecure`; writes need
+  `application/json` and a same-origin (or non-browser) caller; every request's
+  Host is checked against DNS rebinding (`-api-allowed-hosts`); optional
+  `-tls-cert`/`-tls-key`.
+- ~~**`[M]` Event stream you can resume.**~~ **Done.** `/events` ids are
+  monotonic, `Last-Event-ID` replays from a 1024-event ring, a `gap` event says
+  what could not be replayed, and `?type=` / `?address=` filter it. The explorer
+  is driven by it instead of polling.
+- ~~**`[S]` Idempotent payments and invoices over the API.**~~ **Done.**
+  `Idempotency-Key` on `POST /send` and `/tx`; `POST /invoice` with a `paid`
+  event. Invoices are in memory: a restart forgets pending ones.
 - **`[S]` Wider release matrix.** *The unit and the RPM are done; darwin/windows
   are not.* [scripts/packaging/dnas.service](scripts/packaging/dnas.service) is a
   sandboxed unit (`ProtectSystem=strict`, an empty capability bounding set, a
@@ -712,11 +800,45 @@ sections matter most for "toy → real".
   difficulty and paid PPLNS, so what a miner earns tracks the work it did rather
   than the shares it happened to submit. `/pool` reports what the pool owes on
   the next block it finds.
-- **`[S/M]` A public testnet with seeds and a hosted faucet.** The pieces exist —
-  a distinct `testnet` network with its own genesis, and `-faucet` — but nothing is
-  hosted, so joining still means knowing someone's address. It wants DNS seeds
-  (the addrman item in §2), a public node, and a faucet whose abuse control is
-  better than a per-IP cooldown.
+
+  Hardened since: the job template is built once per tip change and shared by
+  every session; `mining.subscribe` is required first, one `mining.authorize` per
+  session, submits are rate-limited, and the 30s refresh re-checks the tip.
+- **`[L]` Real Stratum v1** (`coinb1`/`coinb2`, merkle branch, extranonce1/2,
+  `mining.configure`, `suggest_difficulty`, TLS), then Stratum v2. Deferred: it
+  needs a header layout a stock miner can hash, which DNAS's header is not, so
+  it is a protocol design question before it is a networking one.
+- ~~**`[S/M]` A public testnet with seeds and a hosted faucet.**~~ **Done.** The
+  pieces existed — a distinct `testnet` network with its own genesis, and
+  `-faucet` — but nothing was hosted, joining meant knowing someone's address,
+  and the faucet's only protection was a per-IP cooldown that anyone with a few
+  addresses walks through.
+
+  Joining: networks now carry built-in static and DNS seeds
+  (`NetworkParams.Seeds`/`DNSSeeds`, empty in the source tree — whoever hosts a
+  seed adds it, or calls `core.SetNetworkSeeds`), and `-seeds` gives static
+  fallbacks on the command line. They get exactly the treatment DNS seeds had:
+  consulted only while the node is short of addresses, added as plain `new`
+  entries, and — for the built-in ones — never used when the operator configured
+  `-peers` or `-dnsseeds`, so a private deployment never dials a public seed.
+
+  The faucet ([node/faucet.go](node/faucet.go), [node/faucetpow.go](node/faucetpow.go))
+  now needs four independent limits cleared: a per-recipient cooldown; a
+  per-requester cooldown keyed by the IPv4 /24 or IPv6 /48 rather than the exact
+  address; a hashcash proof of work bound to the recipient and to a single-use,
+  HMAC-authenticated, expiring challenge (`GET /faucet/challenge`; 20 bits by
+  default on testnet, none on regtest); and a global hourly budget (600 DNAS on
+  testnet). `dnas faucet` solves the challenge itself.
+
+  Hosting: `-faucetlisten` serves the faucet publicly from a separate server with
+  its own four routes (a self-contained page that solves the proof of work in the
+  browser, the challenge, the claim, and a read-only `/info`), with no token, so
+  the wallet API stays on loopback. `scripts/testnet/deploy.sh HOST` stands up a
+  two-seed testnet (a mining faucet seed and a relay) as hardened systemd
+  services, idempotently, with `status.sh` and `teardown.sh` beside it, and
+  `scripts/remote-e2e.sh HOST` is the two-host end-to-end check. See
+  [TESTNET.md](TESTNET.md). What is left is operational: keeping a seed up, and a
+  DNS name for it.
 - ~~**`[M]` Persist the reorg history and the share ledger.**~~ **Done.** Both
   were in-memory rings, so a restart lost exactly the record you want after an
   incident and cost a pool its accounting. They now get the same treatment the
@@ -799,9 +921,36 @@ sections matter most for "toy → real".
   invariant instead: whatever the pool holds, what Select returns must apply,
   across one block and across several. It found two gaps on its first run.
 
-- **`[M]` Long-running adversarial testnet.** The in-process `simnet` harness proves
-  convergence in seconds; a real multi-node testnet with churn, partitions, and a
-  rogue miner running for days catches what a unit test cannot.
+- ~~**`[S]` Run the checks CI never ran, and pin what CI runs.**~~ **Done.**
+  Fourteen fuzz targets existed and none was ever run with `-fuzz`; `make fuzz`
+  ([scripts/fuzz.sh](scripts/fuzz.sh)) runs each for a fixed time and
+  [fuzz.yml](.github/workflows/fuzz.yml) does so nightly. `make lint`
+  (golangci-lint, a deliberately conservative [.golangci.yml](.golangci.yml)
+  with the findings that predate it named one by one) and `make vulncheck`
+  (govulncheck) gate CI, as do `bench-check`, `verify-reproducible` and the GUI
+  tests. Every action is pinned by commit SHA, with Dependabot for the actions,
+  the Go modules and the GUI's pip requirement. Next: turn errcheck on and work
+  the baseline exclusions down to nothing.
+
+- ~~**`[M]` End-to-end coverage for the contract flows.**~~ **Done.** HTLC claim
+  and refund, the asset-for-coin swap, the name service, script addresses and
+  payment channels each had unit tests and a CLI, and no test drove the shipped
+  binary through them. The e2e suite now does
+  ([e2e/htlc_e2e_test.go](e2e/htlc_e2e_test.go),
+  [e2e/name_e2e_test.go](e2e/name_e2e_test.go),
+  [e2e/script_e2e_test.go](e2e/script_e2e_test.go),
+  [e2e/channel_e2e_test.go](e2e/channel_e2e_test.go)), on both sides of each
+  rule: the spend that should move coin does, and the one that should not is
+  refused.
+
+- **`[M]` Long-running adversarial testnet.** *In-process half done.*
+  [node/soak_test.go](node/soak_test.go) runs honest nodes plus a withholding
+  miner, a slow/stalling body server and a spammer under random mining,
+  partitions, latency and churn for as long as `DNAS_SOAK` says (nightly: 45
+  minutes), checking reconvergence, bounded structures and goroutine leaks;
+  `DNAS_SOAK_SEED` replays a failing run. Still open: the same adversaries
+  against real hosts over real links for days, which the hosted testnet
+  ([TESTNET.md](TESTNET.md)) is the base for.
 - **`[L]` Independent review / audit.** Before any word stronger than "toy" is used,
   an outside review of the consensus, cryptography, and P2P code.
 

@@ -131,6 +131,15 @@ func NewFromSnapshotWithBodies(s Snapshot, headers []Header, recent []Block) (*B
 	if err := ValidateHeaderChain(headers[1:], headers[0].Hash, 0); err != nil {
 		return nil, fmt.Errorf("invalid header chain: %w", err)
 	}
+	// ValidateHeaderChain checks each header against the target it STATES,
+	// whose only floor is PowLimit. A snapshot is a claim about balances that
+	// nothing below it re-derives, so the chain carrying it must have cost
+	// what the real one cost: every header's Bits must be the retarget's. This
+	// used to be left to the CLI caller, so any other caller of the library
+	// accepted a chain forged at the easiest target in a fraction of a second.
+	if err := ValidateHeaderDifficulty(headers, 1); err != nil {
+		return nil, fmt.Errorf("invalid header chain difficulty: %w", err)
+	}
 	if headers[s.Height].Hash != s.Header.Hash {
 		return nil, errors.New("header at the snapshot height does not match the snapshot")
 	}

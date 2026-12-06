@@ -31,6 +31,28 @@ its own claim fee), and settles — Alice's claim publishes the preimage on-chai
 which is what lets Bob take the asset. Edit the `191xx` ports at the top if they
 are taken.
 
+## fuzz.sh
+
+`./scripts/fuzz.sh` (or `make fuzz`) runs every Go fuzz target in `core` and
+`wallet` for a fixed time each. `go test -fuzz` takes one target per run, so the
+script enumerates them with `go test -list '^Fuzz'` — a new target is picked up
+without editing anything — and runs each anchored (`-fuzz=^Name$`).
+
+```sh
+make fuzz FUZZTIME=10s                       # smoke run, ~3 minutes in all
+FUZZTIME=5m ./scripts/fuzz.sh                # deeper
+FUZZPKGS=./wallet ./scripts/fuzz.sh          # one package
+FUZZRUN=Oracle ./scripts/fuzz.sh             # only targets matching a regex
+```
+
+Env: `FUZZTIME` (default `30s`), `FUZZPKGS` (default `./core ./wallet`),
+`FUZZRUN` (regex filter), `FUZZTIMEOUT` (per-target `go test -timeout`), `GO`.
+A failing target leaves its input under `<pkg>/testdata/fuzz/<Target>/`; commit
+that file with the fix and the ordinary `go test` replays it from then on. The
+script keeps going after a failure, so one crasher does not hide another, and
+exits non-zero at the end. CI runs it nightly
+([fuzz.yml](../.github/workflows/fuzz.yml)).
+
 ## version.sh
 
 Prints the version a build stamps. The release number lives in the
@@ -123,3 +145,38 @@ times slower", not "10% slower".
 ./scripts/bench.sh --update   # run and overwrite the baseline
 ./scripts/bench.sh --check    # run and fail if anything regressed
 ```
+
+Environment: `BENCHTIME` (default `50x`), `BENCHTIMEOUT` (default `60m`; the
+full set takes over ten minutes on a slow or busy machine), `THRESHOLD` (default
+`2.5`; CI uses `4`), `BASELINE` (default `benchmarks/baseline.txt`). The numbers
+depend on the machine and on its load: compare runs made on the same host, and
+when the check fails across the board, re-run on a quiet machine before treating
+it as a regression.
+
+## remote-e2e.sh
+
+`./scripts/remote-e2e.sh <ssh-host> [label]` is the two-host end-to-end check.
+It cross-compiles `dnas` and the e2e test binary for linux/amd64, runs the whole
+black-box suite on the remote machine (part A; `SKIP_SUITE=1` skips it — it takes
+about ten minutes on one vCPU), then starts a node there and one here, peered over
+the public internet (part B), and checks: the API's security defaults (loopback
+bind, refused public bind without a token, 401/415/403, DNS-rebinding refusal),
+protocol v3 negotiation, sync in both directions, an idempotent payment relayed
+and proven, peer metrics and RTT, no spurious reorgs, SSE replay, HMAC-signed
+webhooks, the stratum subscribe-first rule, metrics, dial loops giving up on dead
+seeds, reconnecting after a seed restart, and address-scope hygiene. Part B needs the
+remote's P2P port (`P2P`, default 29100) reachable from here; if a firewall drops
+it, the script says so and stops instead of failing a dozen peering checks.
+
+The remote needs linux/amd64, `curl`, `python3`, `nc`, key-based ssh and the
+P2P port (`P2P`, default 29100) reachable from here; locally it needs `go`, `jq`
+and `curl`. Everything goes under `~/dnas-e2e` on the remote and is removed on
+exit; logs land in `./remote-e2e-<label>` (or `OUT`). Set `REMOTE_IP` when the
+ssh host is an alias rather than an address.
+
+## testnet/
+
+`scripts/testnet/deploy.sh <ssh-host>`, `status.sh` and `teardown.sh` stand up,
+inspect and remove a two-node public testnet (a mining seed with a public faucet
+page, and a relay seed) as hardened systemd services on one host. See
+[TESTNET.md](../TESTNET.md).

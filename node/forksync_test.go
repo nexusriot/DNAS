@@ -62,7 +62,7 @@ func TestLosingForkAsksForNothing(t *testing.T) {
 	n, theirs := forkedNode(t, 6, 3)
 	p, buf := bufPeer()
 	before := n.chain.Tip().Hash
-	n.onBlocks(p, theirs)
+	deliverBlocks(n, p, theirs)
 	if n.chain.Tip().Hash != before {
 		t.Fatal("a shorter fork replaced the chain")
 	}
@@ -93,7 +93,7 @@ func TestForkSuffixIsAssembledAcrossRanges(t *testing.T) {
 		t.Fatalf("the continuation request is not tracked: %+v", req)
 	}
 
-	n.onBlocks(p, rest)
+	deliverBlocks(n, p, rest)
 	if tip := n.chain.Tip(); tip.Hash != theirs[len(theirs)-1].Hash {
 		t.Fatalf("tip = %d/%s, want the fork's tip at %d", tip.Index, short(tip.Hash), len(theirs))
 	}
@@ -114,7 +114,7 @@ func TestForkAssemblyDroppedOnUnrelatedBatch(t *testing.T) {
 	if n.forkAsm == nil {
 		t.Fatal("setup: the first range was not held")
 	}
-	n.onBlocks(p, theirs[5:]) // skips heights 4 and 5
+	deliverBlocks(n, p, theirs[5:]) // skips heights 4 and 5
 	if n.forkAsm != nil {
 		t.Fatal("a non-contiguous batch left the assembly in place")
 	}
@@ -156,7 +156,7 @@ func TestForkAssemblyIsBounded(t *testing.T) {
 func TestRefusedForkSuffixIsCounted(t *testing.T) {
 	n, theirs := forkedNode(t, core.MaxReorgDepth+2, 1)
 	p, buf := bufPeer()
-	n.onBlocks(p, theirs)
+	deliverBlocks(n, p, theirs)
 	if got := n.Reorgs().Refused; got != 1 {
 		t.Fatalf("refused reorgs = %d, want 1", got)
 	}

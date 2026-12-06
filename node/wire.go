@@ -274,6 +274,12 @@ const (
 	fFilters
 	fCFHeaders
 	fBase
+	// Version 3 (protoV3): only ever written to a peer that negotiated it.
+	fAddrs
+	fReason
+	fOf
+	fFeeRate
+	fNonce
 	fEnd byte = 0
 )
 
@@ -389,6 +395,31 @@ func encodeMessageBinary(m Message) []byte {
 		w.field(fTo)
 		w.u64(m.To)
 	}
+	if len(m.Addrs) > 0 {
+		w.field(fAddrs)
+		w.u64(uint64(len(m.Addrs)))
+		for _, a := range m.Addrs {
+			w.str(a.Addr)
+			w.u64(uint64(a.Time))
+			w.strs(a.Caps)
+		}
+	}
+	if m.Reason != "" {
+		w.field(fReason)
+		w.str(m.Reason)
+	}
+	if m.Of != "" {
+		w.field(fOf)
+		w.str(string(m.Of))
+	}
+	if m.FeeRate != 0 {
+		w.field(fFeeRate)
+		w.u64(m.FeeRate)
+	}
+	if m.Nonce != 0 {
+		w.field(fNonce)
+		w.u64(m.Nonce)
+	}
 	w.field(fEnd)
 	return w.b
 }
@@ -501,6 +532,27 @@ func decodeMessageBinary(data []byte, m *Message) error {
 			m.CFHeaders = r.strs()
 		case fBase:
 			m.Base = r.u64()
+		case fAddrs:
+			n := r.count()
+			if r.err != nil {
+				return r.err
+			}
+			as := make([]PeerAddr, 0, n)
+			for i := 0; i < n && r.err == nil; i++ {
+				a := PeerAddr{Addr: r.str()}
+				a.Time = int64(r.u64())
+				a.Caps = r.strs()
+				as = append(as, a)
+			}
+			m.Addrs = as
+		case fReason:
+			m.Reason = r.str()
+		case fOf:
+			m.Of = MsgType(r.str())
+		case fFeeRate:
+			m.FeeRate = r.u64()
+		case fNonce:
+			m.Nonce = r.u64()
 		default:
 			// An unknown field cannot be skipped: the length of its value is
 			// not knowable without understanding the tag. A newer peer sending

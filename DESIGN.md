@@ -150,9 +150,19 @@ instead of coin (the **fee is always paid in coin**). Asset balances are committ
 in the state root alongside coin (`stateLeaf` appends the sorted asset balances),
 so a light client proves an asset balance exactly as it proves a coin balance —
 and `Assets` is `omitempty`, so a coin-only account hashes byte-for-byte as before
-(no genesis change). Supplies are capped (`MaxAssetSupply`) so asset arithmetic
-can't overflow, and the asset state is updated copy-on-write so reorg undo logs
-stay correct.
+(no genesis change). Every single *holding* is capped at `MaxAssetSupply`, so
+asset arithmetic can't overflow, and the asset state is updated copy-on-write so
+reorg undo logs stay correct. A holding cap is not a supply cap: before the
+`assetsupply` upgrade an issuer can mint to the cap, transfer the units away and
+mint again, so an asset's TOTAL is bounded by nothing a holder can verify. From
+`assetsupply` on, each issuance writes a **supply record** into the state (a
+reserved `\x00asset:<id>` key, committed by the state root like a name record,
+[core/assetsupply.go](core/assetsupply.go)) holding the issuer, the committed
+total and a `fixed` flag: a mint must keep the *total* within `MaxAssetSupply`,
+a burn lowers it, and the issuer may `seal` the asset (an `AssetOp` with
+`op: "seal"`) to give up minting for good; a non-fungible issuance is fixed from
+birth. Assets issued before the activation height have no record and keep the
+holding-only rule (§21).
 
 ---
 
@@ -797,10 +807,10 @@ config), which refuses an unknown name outright — a misspelled upgrade that
 silently never activates means being forked off a network where the others did.
 The first two were `UpgradeMultiOutput`, which gates multi-recipient transfers
 (§5), and `UpgradeDustLimit`, a worked example that rejects coin transfers below
-`DustThreshold`; fourteen exist now (`knownUpgrades`: `dustlimit`, `multioutput`,
+`DustThreshold`; sixteen exist now (`knownUpgrades`: `dustlimit`, `multioutput`,
 `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`,
 `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`,
-`bytebasefee`, `canonicalwitness`). Besides *height* activation, an upgrade can be put to a miner
+`bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply`). Besides *height* activation, an upgrade can be put to a miner
 version-bit vote (BIP9, [`core/versionbits.go`](core/versionbits.go)): the
 header carries a `Version` field, `-deployments name:bit:start:timeout:window:threshold`
 defines a vote, `-signalbits` sets which bits this node's miner signals, and
@@ -1010,6 +1020,27 @@ trustworthy as the balances themselves.
   balances, so entries that were admissible on arrival may not be mineable any
   more. After every tip change the node keeps each sender's affordable contiguous
   run and drops the rest, so the pool cannot silently accumulate dead weight.
+  "Affordable" is admission's rule exactly — confirmed spendable balance **plus
+  pending credit** from queued payments — and the sponsor and sender passes repeat
+  until nothing changes, because dropping one entry can withdraw the credit
+  another was counting on. (It used to count the confirmed balance alone, so the
+  first block that left a parent out evicted its CPFP child.)
+- **Money-range and overflow checks.** Admission refuses a `Fee`, or a coin
+  transfer's `Amount+Fee`, above `MaxMoney` (every coin the subsidy schedule will
+  ever mint). Running totals — the per-sponsor fee commitment, a package's fee
+  sum — are checked or saturating adds. Without both, a fee near 2^64 wrapped a
+  sponsor's total to a small number, was admitted, survived `Reconcile`, and —
+  never mineable, never evicted — pushed honest payments out of a full pool.
+- **Per-address pending view.** `Mempool.PendingView(addr)` reports an address's
+  queued debits (its own transactions plus the fees it sponsors for others), the
+  pending credit queued payments owe it, its next usable nonce and the projected
+  spendable balance once everything queued is mined — what a wallet, an explorer
+  or an RPC should show instead of the confirmed balance alone.
+- **Lock order: mempool → chain.** Admission, `Reconcile`, `PendingView` and the
+  package walks read the chain (which takes its own read lock) while holding the
+  mempool lock, so nothing may take the mempool lock while holding the chain's.
+  `Select` therefore snapshots the pool first, releases it, and only then takes
+  the chain's read lock — once, for the whole selection.
 - **Consensus sanity before anything else.** `Add` runs `CheckTxSanity` (§5) first,
   so a transaction no block can contain is never queued — otherwise the miner would
   select it into every candidate and stop producing blocks. Only then come the
@@ -1042,7 +1073,10 @@ trustworthy as the balances themselves.
   `MaxBlockVerifyOps` verification budget (§5), and the transaction-count cap. It also re-applies `CheckTxSanity` and
   `checkTxAtHeight` for the height being built, so a rule that activates *after*
   admission (the dust limit, §8) cannot make the miner select a transaction its
-  own consensus rules would then reject.
+  own consensus rules would then reject. The chain is read under **one** read
+  lock for the whole selection (`SelectTemplate`, which also returns the parent,
+  base fee and bits the set was chosen against); it used to take a lock per
+  lookup, so a block landing mid-select produced a template mixing two tips.
 - **Selection is indexed, and deterministic.** The obvious way to write the above
   is to rescan the pool once per chosen transaction, and that is what it used to
   do — re-deriving every candidate's hash and canonical size on every pass, which
@@ -1189,10 +1223,50 @@ identity*. A plain fork (a well-formed block that just doesn't link to our tip) 
 never penalised. Identity keying is evadable by key rotation and IP keying by
 changing address; both are accepted for a friendly devnet.
 
+Reaching the threshold **disconnects** the peer (`Node.misbehaving`) — it used
+to only log, leaving the peer connected and free to go on. Scores below the
+threshold **decay** one point per `banDecayInterval` (6 min, so 10 points an
+hour): a peer that stalls once a day is never banned, where before ten stalls
+over its whole lifetime were enough. A ban itself lasts `banDuration` (24 h) and
+then lifts entirely. The table is **bounded** (`maxBanEntries`, 4096; plain
+scores are evicted least-recently-touched first, active bans last), and so is
+`bans.json`, which now stores each entry's timestamps so decay and expiry survive
+a restart (a legacy key→score file still loads). IPv6 addresses are keyed by
+their **/64** (`banKeyForIP`): a host is routinely handed a whole /64, so a
+per-address key cost an attacker nothing to rotate out of and grew the table by
+one entry per address. `Node.Unban` accepts a raw IPv6 address for its /64.
+
 **Keepalive.** An established connection is pinged every `pingInterval` and
 dropped if it sends nothing for `peerIdleTimeout` (a read deadline is reset on
 every message). This detects a half-open connection — a peer that died without
-closing — instead of leaking a goroutine and peer slot forever.
+closing — instead of leaking a goroutine and peer slot forever. With a
+version-3 peer the ping carries a random nonce that the pong echoes, which
+turns the keepalive into a round-trip measurement (`ping_ms`/`min_ping_ms` in
+`/peers`); a pong with any other nonce is ignored.
+
+**Per-peer send queue ([node/peer.go](node/peer.go)).** Sending used to be
+synchronous: `p.send` wrote straight to the socket under a 20-second write
+deadline, so a relay loop serving every peer (`broadcastExcept`, `announceTx`,
+`announceBlock`) waited on each in turn and one peer that stopped reading
+delayed block relay to everyone after it by up to 20 s per message. Every
+established peer now has a bounded queue (`peerSendQueue`, 1024 messages)
+drained by its own writer goroutine; a send is a channel push, and a peer whose
+queue is full has stopped reading and is disconnected instead of waited for.
+
+**One session per identity.** A second connection from an identity already
+connected is refused. When two nodes dial each other at once, both ends apply
+the same tie-break — the surviving connection is the one dialed by the side
+with the LOWER identity key — so exactly one session remains rather than each
+side refusing the other's and keeping none. A same-direction duplicate (a
+reconnect racing a dying session) is refused; the stale one times out.
+
+**Who we are connected to.** `connectedTo` (which stops the node dialing an
+address it already has) used to compare against the address a peer *claimed*
+in its `MsgHello`, so an inbound peer could claim a seed's address and the node
+would never dial the real seed. It now compares against the address a
+connection is known to be (`peer.verified`): the address we dialed, for an
+outbound connection; for an inbound one, the hello address only when its host
+is the very IP the connection came from, otherwise the raw remote address.
 
 **Protocol version, network, & capabilities.** Right after the identity exchange
 each side sends a `MsgVersion` carrying its `ProtocolVersion`, its **network name**
@@ -1202,8 +1276,40 @@ the wire format can evolve; a peer on a *different network* is dropped too (§5.
 fail to converge. A peer predating network names sends none, which reads as
 mainnet. Capabilities (`dand` for Dandelion++, `mpool` for mempool
 reconciliation, `txinv` for announcement-based transaction relay, `cf` for
-compact filters over the wire) let optional features be negotiated per-connection without a
+compact filters over the wire, `blocks` for "serves block bodies", `client`
+for a light client) let optional features be negotiated per-connection without a
 version bump.
+
+The version spoken on a connection is the **highest common** one,
+`min(ours, theirs)`. `ProtocolVersion` is 3; version 3 added `notfound`,
+`reject`, `sendheaders` and `feefilter`, a nonce on ping/pong, `getdata` by
+hash, and timestamped address gossip. Each addition is a new message type or
+binary field (`fAddrs`, `fReason`, `fOf`, `fFeeRate`, `fNonce`), and every one is
+sent only to a peer that negotiated 3 — the binary decoder refuses an unknown
+field, so this is what keeps a version-2 node working unchanged against a
+version-3 one.
+
+- **`notfound`** answers a `gettx` (by `Hashes`) or `getdata` (by `Hash`/`Index`)
+  the node cannot serve, so the asker moves on at once instead of timing out.
+- **`reject`** (`Of`, `Hash`, `Reason`) tells a peer something it sent was
+  refused; informational only (logged, counted in `rejects_received`).
+- **`getdata` by hash.** Our requests now carry the announced `Hash` with the
+  `Index`, and a node answers by hash when one is given — asking by height is
+  ambiguous across a reorg, where the block at a height is not the one that
+  was announced. An older peer ignores the hash and answers by height.
+- **`sendheaders`** asks to be told about new blocks with the header itself
+  (`MsgHeaders`) rather than an `inv`, saving the `getheaders` round trip; a
+  node honours it for peers that do not take compact blocks. Nodes do not send
+  it themselves (they prefer compact relay); it is for light clients.
+- **`feefilter`** carries the sender's relay-fee floor (`Mempool.MinFee`, base
+  units per byte), sent on connect and whenever it changes; the receiver stops
+  announcing transactions paying less.
+- **`blocks` / `client`.** Every full node advertises `blocks`; a light client
+  (`dialLight`) advertises `client` and not `blocks`. A version-3 peer without
+  `blocks`, or any `client`, is never assigned a block range or asked for
+  headers to back with bodies — it could only stall and be ban-scored for
+  something it never offered. A pre-v3 peer is assumed to serve blocks unless
+  it says it is a client.
 
 **Mempool reconciliation.** Transactions are otherwise only ever *pushed* as they
 arrive, so a node that was down when a payment was broadcast never learns of it
@@ -1216,7 +1322,14 @@ The request waits until we are **caught up**, which is not a nicety: admission i
 checked against confirmed state, so a node still downloading the chain would
 reject every transaction it was told about — the sender's coin does not exist yet
 as far as it knows. The sync loop issues it once the tip reaches the best height a
-peer has announced (`reconcileMempoolWithPeers`).
+connected peer has proven (`reconcileMempoolWithPeers`).
+
+Serving it is bounded too: a node answers `getmempool` **once per connection**,
+and leaves out transactions still in their **Dandelion++ stem phase**
+(`dandelion.inStem`) — they sit in the pool like any other, but until they
+fluff only the stem should know of them, and serving them to whoever asks (any
+number of times) told a spy exactly which node a transaction was passing
+through. A stem transaction is not served by id (`gettx`) either.
 
 **Dandelion++ transaction relay (origin privacy).** A newly submitted transaction
 is not broadcast to every peer immediately — that would let a network observer
@@ -1233,9 +1346,24 @@ on the network first (defeating a peer that black-holes stem transactions). It i
 enabled by default (`-dandelion`) and degrades to plain broadcast when off or when
 no peer supports it. (`node/dandelion.go`.)
 
-**Discovery (`peerbook`).** Nodes gossip known addresses (`MsgGetPeers` /
-`MsgPeers`) and auto-dial discovered peers up to `-maxpeers`, excluding
-self/dupes/already-connected.
+**Discovery (`peerbook`, `addrman`).** Nodes gossip known addresses
+(`MsgGetPeers` / `MsgPeers`). Gossip only ever **adds to the addrman's `new`
+table**; nothing is dialed straight from a peers message any more. It used to
+be — every gossiped address got a dial loop on the spot — so a peer gossiping
+unreachable addresses in distinct /16s could fill every outbound slot with dial
+loops that never connected and never ended. Dials are now chosen only by
+`addrman.Select` (via `fillOutbound`, tried addresses first, under the
+per-group cap), each connect is bounded by `dialTimeout` (10 s; `net.Dial` has
+no deadline of its own), and a dial loop that fails `maxDialLoopFailures` (6)
+times in a row ends and frees its outbound slot. Operator-configured peers are
+never retired from the addrman, so they are picked again on the next refill.
+
+With a version-3 peer the answer carries `Addrs` — each address with the Unix
+time it was last known good and the capabilities it advertised — instead of
+the bare `Peers` list an older peer still gets. Entries older than three days,
+more than ten minutes in the future, from a `client`, or from a v3 node that
+does not advertise `blocks`, are ignored; the rest refresh the addrman's
+`seen`/`caps` and are offered freshest first.
 
 **Eclipse & DoS resistance.** Because the network is open, a node bounds who can
 fill its slots: inbound connections are admitted (`admitInbound`, before the
@@ -1248,6 +1376,14 @@ demos aren't limited. Each peer's read loop runs a **token-bucket rate limiter**
 message asks a node for its whole chain: every block-bearing answer is a range
 capped at `maxBlocksBatch`. These bound the resource-exhaustion vectors that a
 permissionless network exposes.
+
+The message rate limit counts messages, and one `getblocks` is one message
+that may be answered with `maxBlocksBatch` full blocks — so serving is bounded
+separately, in **bytes**: each peer has an upload token bucket
+(`uploadBytesPerSec` 4 MiB/s, `uploadBurstBytes` 64 MiB). A block batch is cut
+short when the bucket runs dry (an empty batch is the honest "not now", which
+the asker treats as a lack mark), and a `getdata`, `gettx` or `getmempool` that
+does not fit is answered `notfound` (v3) or not at all.
 
 **Sync protocol.** New blocks are announced by hash and pulled on demand; catch-up
 is headers-first; forks transfer only the divergent suffix:
@@ -1263,7 +1399,9 @@ is headers-first; forks transfer only the divergent suffix:
 | Headers-first sync | `MsgGetHeaders` (+ block locator) → `MsgHeaders` |
 | Ranged body sync   | `MsgGetBlocks` → `MsgBlocks` (several ranges in flight, tracked and timed out) |
 | Fork suffix past one batch | `MsgGetBlocks` again, for the next range of the same suffix ([node/forksync.go](node/forksync.go)) |
-| Discovery          | `MsgGetPeers` → `MsgPeers`                 |
+| Discovery          | `MsgGetPeers` → `MsgPeers` (`Addrs` with timestamps + caps for v3; `Peers` strings otherwise) |
+| Misses / refusals (v3) | `MsgNotFound`, `MsgReject`             |
+| Relay preferences (v3) | `MsgSendHeaders`, `MsgFeeFilter`       |
 
 Fork resolution uses a **block locator** (`Locator` / `LocatorFork`): the peer
 finds the last common block and only the suffix is transferred and applied via
@@ -1296,10 +1434,21 @@ now tracks what it asked for, from whom and when:
   and keeps that peer out of the rotation for that window for `lackMarkTTL`.
   Only silence is treated as stalling — before the empty answer existed, an
   honest peer that was merely behind got ban-scored for it;
-- `bestHeight` records the highest height any peer has announced, so the loop can
-  tell it is behind and restart the headers-first pipeline when nothing is
-  outstanding — announcements are only hints, and nothing is trusted until the
-  blocks themselves validate;
+- each peer's **proven** best height (`peer.best`) is raised only by a header
+  batch that links to our chain and passes proof of work *and the difficulty
+  the chain requires at each height* (`checkHeaderDifficulty`, which runs
+  `core.ValidateHeaderRunDifficulty` over the batch with our own headers
+  beneath it), or by a block that connects. The network's best height is the
+  maximum over CONNECTED peers, so it falls when the peer that set it leaves.
+  It used to be one node-wide high-water mark raised by any `inv`, or by a
+  block whose work met only the target it claimed (nearly free at the easiest
+  target) — and once raised it never came down, so a single message left a
+  node "behind" for its whole uptime: mempool reconciliation never ran,
+  `blocks_behind` stayed wrong, and getheaders went out every tick;
+- a `blocks` answer is taken only if it **matches the request** outstanding
+  with that peer (starts at its `from`, stays within its `to`); anything else
+  is ignored, so an unsolicited batch can neither clear a stalling peer's
+  request nor be buffered;
 - with a request already in flight and a long way still to go, up to
   `maxSyncPeers` *other* peers are asked for the windows beyond it, so catch-up is
   not limited to one peer's upload speed.
@@ -1309,9 +1458,19 @@ arrived yet is buffered rather than discarded, and connected the moment the pare
 lands. This happens constantly — a gossip race announces N+1 while N is in flight,
 and parallel ranges arrive out of order — and without the buffer each occurrence
 costs a full headers-then-bodies round trip to fetch again. The pool is bounded
-and only accepts blocks that are valid on their own terms (`SelfValid`: proof of
-work, merkle root, leading coinbase), so a peer cannot fill a node's memory with
-cheap junk.
+(by count and bytes), and it only accepts a block that a **validated header
+names** (`validHdrs`: the header passed linkage, proof of work and the expected
+difficulty in `onHeaders`) and that is valid on its own terms (`SelfValid`).
+Proof of work against a block's own claimed target was the only check before,
+and at the easiest target it is nearly free, so cheap far-future blocks could
+push real out-of-order windows out of the pool. Each peer may also hold at
+most `maxOrphansPerPeer` (one batch) of it.
+
+**Transaction requests.** An announced transaction is requested from one peer,
+and every other peer that announces it is remembered (`maxTxAnnouncers`). If
+the asked peer withholds it — times out, answers `notfound`, or disconnects —
+the next announcer is asked, so a peer that announces and never delivers no
+longer stalls a transaction for good.
 
 **Bounded memory.** The gossip de-duplication sets, the orphan pool and the
 validation cache are all bounded FIFOs, and the mempool is capped, so a
@@ -1565,9 +1724,16 @@ reach consensus only once the `checkedaddresses` upgrade is scheduled
 (`UpgradeCheckedAddresses`); until then a malicious client can still burn its own
 coins.)
 
-**At-rest encryption.** Key files can be encrypted with PBKDF2 + AES-256-GCM,
-opt-in via the `DNAS_WALLET_PASSPHRASE` env var (kept out of flags so it doesn't
-leak into `ps`).
+**At-rest encryption.** Key files are encrypted with PBKDF2-HMAC-SHA256
+(600,000 rounds, stored per file so older 200,000-round files still open) +
+AES-256-GCM, **by default**: the CLI takes the passphrase from
+`DNAS_WALLET_PASSPHRASE` (kept out of flags so it doesn't leak into `ps`) or an
+echo-off terminal prompt, and with neither refuses to write a plaintext key
+unless the operator opts out explicitly (`DNAS_WALLET_PLAINTEXT=1`,
+`-plaintext-wallet`). It used to be opt-in, which meant almost every key file was
+plaintext. argon2id would be the better KDF, but it is not in the standard
+library and every module here is stdlib-only. Key material is zeroed
+(`Wallet.Wipe`) when a command is done with it.
 
 **BIP39 + HD.** A wallet can be backed up as a BIP39 mnemonic (vendored canonical
 English wordlist, PBKDF2 seed) that deterministically derives many addresses.
@@ -1636,7 +1802,8 @@ to WebAssembly (`cmd/wasmverify`, built by `make wasm`).
 transaction *is* in a block; it says nothing about a block a client didn't ask
 about. To let a wallet learn which blocks concern it — and prove which do *not* —
 each block also has a **Golomb-Coded Set** filter (`core/cfilter.go`) over the
-addresses it touches. Items are placed with SipHash-2-4 and delta-encoded with
+addresses it touches (senders and recipients, and — from the `filterfeepayer`
+upgrade on — fee sponsors, whose balance a block debits too). Items are placed with SipHash-2-4 and delta-encoded with
 Golomb-Rice coding (P=19, M=784931). Testing the filter for an address gives no
 false negatives: a non-match is a **proof of non-inclusion** for that block; a
 match is "probably present, download to confirm" (≈1/M false positives). The API
@@ -1936,8 +2103,10 @@ with `httptest`). Highlights:
 - **Webhooks:** `-webhook URL` POSTs every event to a service that wants to be
   *called* rather than hold an SSE connection open — a shop backend, a bot, a
   cron job ([node/webhook.go](node/webhook.go)). Delivery runs off a bounded
-  queue on its own goroutine and never blocks block processing: a receiver far
-  enough behind to fill the queue loses events, which it had lost either way, and
+  queue per URL, each on its own goroutine, and never blocks block processing —
+  nor another receiver: one dead URL used to stall delivery to all the others
+  behind a single shared queue. A receiver far
+  enough behind to fill its queue loses events, which it had lost either way, and
   stalling a node to wait for somebody's web server would be the wrong trade in
   every direction. A 5xx or a transport error is retried a few times with a
   growing delay; a 4xx is not, because a retry cannot fix a request the receiver
@@ -1945,7 +2114,12 @@ with `httptest`). Highlights:
   receiver can tell a regtest event from a mainnet one and can spot a gap.
   `GET /webhooks` reports sent/failed/dropped/queued — a silently failing webhook
   is otherwise invisible from outside, since "nothing" is also what a quiet chain
-  looks like.
+  looks like. With a secret configured (`-webhooksecret` / `DNAS_WEBHOOK_SECRET`)
+  every delivery is signed: `X-DNAS-Timestamp: <unix seconds>` and
+  `X-DNAS-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>`,
+  re-signed on every retry. A receiver recomputes the HMAC over the raw body,
+  compares in constant time and rejects stale timestamps
+  (`node.VerifyWebhook`), which stops both forgery and replay.
 - **Bounded request bodies.** Every write endpoint decodes through `decodeBody`,
   which wraps the body in an `http.MaxBytesReader` and answers **413** *before*
   parsing: 64 KiB for the small control payloads (an address, a peer, a bool),
@@ -1992,7 +2166,14 @@ with `httptest`). Highlights:
   extra dependency (keeping the `api` module self-contained), and drops straight
   into the explorer. Internally a node has a tiny publish/subscribe bus
   (`node/events.go`) whose subscribers get a buffered channel; a slow consumer
-  drops events rather than stalling the node's hot paths.
+  drops events rather than stalling the node's hot paths. Because events can be
+  lost, the API numbers them: one hub (`api/events.go`) subscribes once, gives
+  each event a monotonic id and keeps the last 1024 in a ring. A client that
+  reconnects with `Last-Event-ID` is replayed what it missed, and when the ring
+  has moved past that it gets a `gap` event instead of silence — the signal to
+  re-sync from the REST reads. `?type=` and `?address=` filter server-side, so a
+  merchant watching one address is not sent every mempool tx. A `paid` event
+  reports an invoice (`POST /invoice`) settled by a block.
 - **Write (guarded):** `POST /send` (built + signed by the node wallet; optional
   nonce/expiry/lock_until/memo), `POST /tx` (a fully-signed tx incl. multisig,
   HTLC, a vault spend, a sponsored transfer, an asset transfer or an issuance),
@@ -2027,13 +2208,24 @@ with `httptest`). Highlights:
 
   When `DNAS_API_TOKEN`
   is set these require an `Authorization: Bearer <token>` header
-  (constant-time compared); read endpoints stay open, and an unset token leaves
-  the whole API open (the localhost/toy default). The token is read from the
-  environment, not a flag, so it doesn't leak into `ps`.
-- **Stateless wallet helpers:** `POST /multisig/address`, `POST /htlc/address`,
-  `POST /vault/address`, and `POST /wallet/hd` compute an address or derive HD addresses without
-  touching node state or holding a secret. They exist so the thin clients (§16)
-  share one crypto implementation instead of re-deriving it.
+  (constant-time compared); read endpoints stay open. The token is read from the
+  environment, not a flag, so it doesn't leak into `ps`. An unset token leaves
+  the writes open, which is why the API now **binds to 127.0.0.1 by default** and
+  refuses a public bind without a token (`-insecure` overrides). Loopback alone
+  is not enough against a browser, which will happily post to localhost on a
+  hostile page's behalf, so every request also passes `api/security.go`: the
+  `Host` must be loopback, an IP or an allowed name (DNS rebinding), and a write
+  must be JSON and not cross-site (CSRF). `/send` and `/tx` accept an
+  `Idempotency-Key` so a client that lost a reply can retry without paying twice,
+  and `POST /rpc` exposes the same route table as JSON-RPC 2.0 for tooling that
+  expects it.
+- **Stateless wallet helpers:** `POST /multisig/address`, `POST /htlc/address`
+  and `POST /vault/address` compute an address without touching node state or
+  holding a secret. They exist so the thin clients (§16) share one crypto
+  implementation instead of re-deriving it. `POST /wallet/hd` did the same for HD
+  derivation, but it carries a mnemonic — every key the wallet will ever have —
+  over HTTP, so it is now token-only and deprecated; the clients call
+  `dnas wallet hd` locally instead.
 
 The web explorer (`api/explorer.html`, embedded via `//go:embed`) is served at
 `/`: live status, expandable blocks, mempool, the asset registry, a panel for
@@ -2101,7 +2293,9 @@ fallback (for a dropped stream or a node without the endpoint); the GUI polls.
 Neither standalone client can import the Go `wallet` package (the TUI is out of
 the workspace; the GUI is Python), which is exactly why multisig/HD/HTLC address
 derivation is exposed as **stateless API endpoints** — one source of truth for
-the crypto. All of them attach `DNAS_API_TOKEN` to write requests when it is set,
+the crypto — except HD derivation, which needs the seed: for that both run the
+local `dnas` binary (`dnas wallet hd`, mnemonic on stdin), so the phrase never
+leaves the machine. All of them attach `DNAS_API_TOKEN` to write requests when it is set,
 so a locked-down node still works from the same host.
 
 **Self-custodial mode.** Both clients paid through `POST /send`, which asks the
@@ -2221,7 +2415,7 @@ govern — the proof-of-work targets and `lwmaWindow` in
 | `MetadataHashLen`     | 64               | hex length of a non-fungible asset's sha256 commitment ([core/asset.go](core/asset.go)) |
 | `MaxPackageAncestors` / `MaxPackageDescendants` | 25 / 25 | unconfirmed dependants, **over other senders only** (policy, [core/package.go](core/package.go)) |
 | `MaxPackageBytes`     | 101 000          | total size of one dependency package (policy) |
-| `DefaultTrieCacheNodes` | 250 000        | retained account-trie nodes; a bounded cache, so a miss costs a rebuild and never a wrong root (policy, [core/statetrie.go](core/statetrie.go)) |
+| `DefaultTrieCacheNodes` | 250 000        | retained account-trie nodes (about 2.4 per account in the live trie); a bounded cache that evicts nodes a commit replaced before anything live, so a miss costs a rebuild and never a wrong root (policy, [core/statetrie.go](core/statetrie.go)) |
 | `wireMinBinaryVersion` | 2               | peer protocol version from which binary frames are sent ([node/wire.go](node/wire.go)) |
 
 ---
@@ -2496,7 +2690,19 @@ See [scripts/README.md](scripts/README.md) for the script details.
   it has no MITM authentication unless the operator pins a peer's identity
   (`<pubkey>@host:port`); otherwise safety rests on connecting to many peers. Bans
   persist across a graceful restart but a hard kill can lose them (re-learned
-  from peers).
+  from peers). Bans now disconnect, decay and expire (24 h), the table is capped
+  at 4096 entries, and IPv6 is keyed by /64 — so a ban is a speed bump for a
+  determined attacker with many /64s or keys, not a wall. The per-peer upload
+  budget and send queue bound what one peer can cost, not what many can. The
+  one-session-per-identity rule and the inbound `connectedTo` check trust the
+  remote IP the transport reports, which on a NATed or proxied host is the
+  proxy's.
+- Address gossip (v3 `Addrs`) carries a timestamp and capabilities that are
+  the gossiping peer's word; they are screened for age, future dates and
+  "serves blocks", but a peer can still advertise a fresh timestamp on an
+  address that does not exist. That costs the victim at most one dial loop
+  (bounded by `dialTimeout` and `maxDialLoopFailures`), and `tried` addresses
+  are preferred over anything gossiped.
 - Consensus is defined by a canonical binary encoding (portable across
   implementations), but there is still only ONE implementation — no second client
   has verified the spec. A language-neutral corpus of golden consensus vectors
@@ -2607,10 +2813,15 @@ See [scripts/README.md](scripts/README.md) for the script details.
   on the snapshot's authority, which it says rather than glosses. The bodies it
   drops still take their inclusion proofs and compact filters with them (410,
   `body_height`).
-- Webhook delivery is at-most-once behind a bounded queue: a receiver far enough
-  behind loses events rather than the node growing a backlog for it. A service
-  that must not miss a payment should reconcile against `/chain` or
-  `/address/{addr}/history`.
+- Webhook delivery is at-most-once behind a bounded queue per URL: a receiver
+  far enough behind loses events rather than the node growing a backlog for it.
+  A service that must not miss a payment should reconcile against `/chain` or
+  `/address/{addr}/history`. Signing is optional and off by default; an
+  unsigned webhook cannot be told apart from anyone else POSTing to the
+  receiver.
+- The Stratum server frames jobs Stratum-style but the job is a DNAS candidate
+  block, not `coinb1`/`coinb2` plus a merkle branch, so off-the-shelf Bitcoin
+  mining software cannot use it (real Stratum v1 framing is deferred; ROADMAP).
 - The API rate limit keys on the client IP and ignores `X-Forwarded-For` on
   purpose (a client-set header would hand out a fresh bucket per request), so a
   node behind a real proxy needs the limit at the proxy. It is also per-process:
@@ -2649,6 +2860,35 @@ See [scripts/README.md](scripts/README.md) for the script details.
   process launch per operation, a dependency on the binary being present, and
   `make wasm` in the build. The alternative cost was a verifier that said
   "PROVEN" about arithmetic nobody had checked.
+- Asset supply is committed only for assets issued at or after the
+  `assetsupply` upgrade. An older asset's total was never committed and cannot
+  be reconstructed from the state, so it keeps the holding-capped mint rule and
+  cannot be sealed. Fixing supply at issuance is two transactions (issue, then
+  `seal`, which may share a block), not a flag on the issuance itself — that
+  would have changed the transaction encoding.
+- Compact filters include a transaction's fee payer only from the
+  `filterfeepayer` upgrade on. Below it, a block that debited a sponsor's balance
+  does not match the sponsor's address, so a sponsoring light client must not
+  read a non-match below that height as proof its balance was untouched.
+- The mempool's affordability rule (admission and `Reconcile`) is a greatest
+  fixed point: two queued transactions that pay each other can keep each other
+  admissible although neither sender could fund its own. `Select` never mines
+  such a pair (it simulates credits in order), so they sit at the top of their
+  runs as eviction candidates until they expire.
+- A disk-state flush that fails leaves the overlay in RAM and retries at the next
+  threshold; it no longer fails silently (`Blockchain.StateFlushStatus`: failure
+  count, consecutive-failure streak, last error, overlay size), but nothing stops
+  the overlay growing while the cause persists — that is for an operator alerted
+  by health/metrics to fix. There is still no tip marker: every start replays the
+  block log into a fresh account file. Skipping the replay would also need the
+  undo logs, transaction index, filter-header chain and history accumulator the
+  replay rebuilds, so it is not a matter of trusting the file alone.
+- An offloaded body that cannot be read back is an error (`ErrBodyUnavailable`),
+  not a placeholder: `BlocksRange` stops before it, `FindTxProof` reports a miss
+  (`FindTxProofErr` says which kind), and `Save` refuses — as it does for a
+  pruned chain, which it can no longer export as a file `Load` cannot replay.
+  A pruned node de-indexes pruned transactions, so its miss is reported as both
+  `ErrTxNotFound` and `ErrPrunedBody`: it cannot know which is true.
 - The asset registry describes what the chain issued, but a fast-synced node
   cannot recover the issuances below its snapshot: the balances are in the
   snapshot's state and the descriptions are not, and they only appear if the

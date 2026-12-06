@@ -127,3 +127,36 @@ func TestReorgFromLosingSuffixRejected(t *testing.T) {
 		t.Fatal("the live chain must be unchanged")
 	}
 }
+
+// A range that overlaps blocks we already hold — a getblocks answer that
+// arrives after compact relay moved our tip — must not disconnect and
+// reconnect our own blocks. It used to: every overlap was recorded as a
+// reorg of the overlap's depth.
+func TestReorgFromSkipsBlocksWeAlreadyHold(t *testing.T) {
+	alice, _ := wallet.New()
+	src := NewBlockchain()
+	for i := 0; i < 6; i++ {
+		mustAdd(t, src, mineOn(t, src, alice.Address(), nil))
+	}
+	all := src.Blocks()
+
+	bc := NewBlockchain()
+	for _, b := range all[1:4] { // we already hold heights 1..3
+		mustAdd(t, bc, b)
+	}
+	adopted, disconnected, err := bc.ReorgFrom(0, all[1:]) // the peer answers 1..6
+	if err != nil || !adopted {
+		t.Fatalf("adopted=%v err=%v", adopted, err)
+	}
+	if len(disconnected) != 0 {
+		t.Fatalf("disconnected %d blocks we already held", len(disconnected))
+	}
+	if bc.Tip().Hash != src.Tip().Hash {
+		t.Fatal("did not extend to the peer's tip")
+	}
+	// An answer entirely made of blocks we hold changes nothing.
+	adopted, disconnected, err = bc.ReorgFrom(0, all[1:])
+	if err != nil || adopted || len(disconnected) != 0 {
+		t.Fatalf("a fully-held range: adopted=%v disconnected=%d err=%v", adopted, len(disconnected), err)
+	}
+}

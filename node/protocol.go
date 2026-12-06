@@ -68,6 +68,27 @@ const (
 	// once right after the authenticated handshake so incompatible peers are
 	// dropped and optional features (e.g. Dandelion++) can be negotiated.
 	MsgVersion MsgType = "version"
+
+	// Protocol version 3 additions. Every one of these is sent only to a peer
+	// whose negotiated version is at least protoV3, so an older node never sees
+	// a type or a binary field it would have to refuse.
+
+	// MsgNotFound answers a request (gettx by Hashes, getdata by Hash/Index) for
+	// something this node does not have, so the asker moves on at once instead
+	// of waiting out a timeout.
+	MsgNotFound MsgType = "notfound"
+	// MsgReject tells a peer that something it sent was refused, and why
+	// (Of = the refused message's type, Hash = what it named, Reason = text).
+	// Purely informational: it is logged and counted, never acted on.
+	MsgReject MsgType = "reject"
+	// MsgSendHeaders asks the receiver to announce new blocks to us with their
+	// header (MsgHeaders) instead of a bare MsgInv, saving the getheaders round
+	// trip. A peer that asks is answered that way for the rest of the session.
+	MsgSendHeaders MsgType = "sendheaders"
+	// MsgFeeFilter carries the sender's relay-fee floor (FeeRate, base units per
+	// byte): the receiver stops announcing transactions that pay less, since the
+	// sender would only refuse them.
+	MsgFeeFilter MsgType = "feefilter"
 )
 
 // Protocol version and capabilities.
@@ -75,8 +96,17 @@ const (
 	// ProtocolVersion is the wire-protocol version this node speaks; peers below
 	// MinProtocolVersion are dropped. Capability strings let features roll out
 	// without a version bump.
-	ProtocolVersion    = 2
+	//
+	// The version actually spoken on a connection is the HIGHEST COMMON one:
+	// min(ours, theirs), as long as that is at least MinProtocolVersion. Version
+	// 3 added notfound/reject/sendheaders/feefilter, nonce-carrying pings, and
+	// timestamped address gossip (Message.Addrs); each is used only with a peer
+	// that negotiated 3, so a version-2 peer keeps working unchanged.
+	ProtocolVersion    = 3
 	MinProtocolVersion = 1
+
+	// protoV3 is the first version that understands the additions above.
+	protoV3 = 3
 
 	// CapDandelion advertises support for Dandelion++ stem/fluff transaction relay.
 	CapDandelion = "dand"
@@ -99,6 +129,18 @@ const (
 	// trustworthy is "ask several independent peers" — which a client that
 	// cannot speak the peer protocol has no way to do.
 	CapCFilters = "cf"
+
+	// CapServesBlocks advertises that the peer keeps and serves block bodies
+	// (getblocks/getdata). Every full node advertises it. A version-3 peer that
+	// does NOT is never assigned a block range: it would only stall, be dropped
+	// and be ban-scored for something it never offered. A peer below version 3
+	// predates the capability and is assumed to serve blocks unless it says it
+	// is a client.
+	CapServesBlocks = "blocks"
+	// CapClient marks a light client: it follows headers and filters, holds no
+	// block bodies, and does not listen. It is never assigned block ranges, and
+	// its address is never gossiped.
+	CapClient = "client"
 )
 
 // Protocol limits (caps on what a single message may carry, to bound work).
@@ -137,6 +179,9 @@ type Message struct {
 	// discovery
 	Addr  string   `json:"addr,omitempty"`
 	Peers []string `json:"peers,omitempty"`
+	// Addrs is version-3 address gossip: each address with when it was last
+	// known good and what it advertised. Sent instead of Peers to a v3 peer.
+	Addrs []PeerAddr `json:"addrs,omitempty"`
 
 	// version / capability negotiation
 	Version int      `json:"version,omitempty"`
@@ -187,4 +232,17 @@ type Message struct {
 	// set, because an empty filter is a proof of ABSENCE and would tell a client
 	// its address is provably not in a block this node simply cannot read.
 	Base uint64 `json:"base,omitempty"`
+
+	// Version 3 fields (see protoV3).
+	Reason  string  `json:"reason,omitempty"`  // MsgReject: why
+	Of      MsgType `json:"of,omitempty"`      // MsgReject: the type of the refused message
+	FeeRate uint64  `json:"feerate,omitempty"` // MsgFeeFilter: base units per byte
+	Nonce   uint64  `json:"nonce,omitempty"`   // MsgPing/MsgPong: matches a pong to its ping, for RTT
+}
+
+// PeerAddr is one entry of version-3 address gossip.
+type PeerAddr struct {
+	Addr string   `json:"addr"`
+	Time int64    `json:"time"`           // Unix seconds the address was last known good
+	Caps []string `json:"caps,omitempty"` // what it advertised (CapServesBlocks, ...)
 }

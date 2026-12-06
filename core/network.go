@@ -65,11 +65,34 @@ type NetworkParams struct {
 	// exists to stop timestamp games with the difficulty, and regtest does not
 	// retarget, so a day costs nothing there.
 	FutureDrift int64
+
+	// FaucetPoWBits is the proof of work a faucet request must carry by default
+	// on this network (leading zero bits of a hashcash digest; see the node's
+	// faucet). Zero means none. A public network needs it, because a per-client
+	// cooldown alone is beaten by anyone with a handful of addresses; a private
+	// one (regtest) does not.
+	FaucetPoWBits int
+	// FaucetBudget is the default ceiling on what a faucet pays out per hour, in
+	// base units, across ALL requesters. Zero means no ceiling.
+	FaucetBudget uint64
+
+	// Seeds are static host:port addresses a node falls back on to find its
+	// first peers, and DNSSeeds hostnames whose A/AAAA records list them. Both
+	// are consulted only when the operator gave no -peers and no -dnsseeds and
+	// the node is short of addresses of its own, and what they return goes into
+	// the address manager with no special standing (see the node's dnsseed.go).
+	// Empty in this source tree: a hosted seed is added here (or passed with
+	// -seeds) by whoever runs one — see TESTNET.md.
+	Seeds    []string
+	DNSSeeds []string
 }
 
 var networks = map[string]NetworkParams{
 	MainNet: {Name: MainNet, ID: "", DefaultNetKey: "", NoRetarget: false, Faucet: false},
-	TestNet: {Name: TestNet, ID: "dnas-testnet", DefaultNetKey: "", NoRetarget: false, Faucet: true},
+	TestNet: {
+		Name: TestNet, ID: "dnas-testnet", DefaultNetKey: "", NoRetarget: false, Faucet: true,
+		FaucetPoWBits: 20, FaucetBudget: 600 * Coin,
+	},
 	RegTest: {Name: RegTest, ID: "dnas-regtest", DefaultNetKey: "dnas-regtest", NoRetarget: true, Faucet: true, FutureDrift: 24 * 3600},
 }
 
@@ -80,6 +103,8 @@ var (
 
 // Networks lists the known network names, sorted.
 func Networks() []string {
+	networkMu.RLock()
+	defer networkMu.RUnlock()
 	out := make([]string, 0, len(networks))
 	for name := range networks {
 		out = append(out, name)
@@ -93,14 +118,38 @@ func Networks() []string {
 // signing preimage, so switching networks mid-run would invalidate everything
 // already computed. It also applies the network's difficulty policy.
 func SetNetwork(name string) error {
+	networkMu.Lock()
 	p, ok := networks[name]
+	if ok {
+		network = p
+	}
+	networkMu.Unlock()
 	if !ok {
 		return fmt.Errorf("unknown network %q (known: %v)", name, Networks())
 	}
-	networkMu.Lock()
-	network = p
-	networkMu.Unlock()
 	NoRetarget = p.NoRetarget
+	return nil
+}
+
+// SetNetworkSeeds replaces the built-in static and DNS seeds of a network (and
+// of the one in force, if it is that network). It is how a distribution — or a
+// test — ships seeds without editing the table above; the node only consults
+// them under the rule described on NetworkParams.Seeds.
+func SetNetworkSeeds(name string, seeds, dnsSeeds []string) error {
+	networkMu.Lock()
+	p, ok := networks[name]
+	if ok {
+		p.Seeds = append([]string(nil), seeds...)
+		p.DNSSeeds = append([]string(nil), dnsSeeds...)
+		networks[name] = p
+		if network.Name == name {
+			network.Seeds, network.DNSSeeds = p.Seeds, p.DNSSeeds
+		}
+	}
+	networkMu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown network %q (known: %v)", name, Networks())
+	}
 	return nil
 }
 

@@ -173,7 +173,7 @@ func anchorAdd(args []string) {
 	}
 	base := ensureHTTP(*apiAddr)
 	adoptNetwork(base) // the signature below is network-bound
-	w, _, err := wallet.LoadOrCreateEncrypted(*keyFile, walletPassphrase())
+	w, _, err := openKeyFile(*keyFile)
 	if err != nil {
 		log.Fatalf("key: %v", err)
 	}
@@ -231,7 +231,7 @@ func writeReceipt(path string, r anchorReceipt) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	return wallet.WriteFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 func readReceipt(path string) (anchorReceipt, error) {

@@ -148,7 +148,7 @@ Usage:
   dnas escrow new|show|release|refund 2-of-3 buyer/seller/arbiter escrow
   dnas wallet sign|verify             prove you control an address, off-chain
   dnas wallet passphrase              change (or remove) a key file's passphrase
-  dnas backup save|list|restore       encrypt the files a re-sync cannot replace
+  dnas backup save|list|restore|verify  encrypt the files a re-sync cannot replace
   dnas tx inspect|verify              decode and check a transaction before submitting
   dnas tx export -address A [-o F]    an address's history as CSV or JSON
   dnas assets [show ID]               what assets exist, and who holds them
@@ -174,7 +174,15 @@ it. It reads the running node directly, so it works with no HTTP API reachable.
 Node flags:
   -listen ADDR    p2p listen address (default ":3000")
   -advertise ADDR address peers should dial us at (default: -listen)
-  -api ADDR       HTTP API address (default ":8080")
+  -api ADDR       HTTP API address (default "127.0.0.1:8080"). A non-loopback
+                  address is REFUSED unless DNAS_API_TOKEN is set or -insecure
+  -insecure       serve a non-loopback API with no token (anyone can spend)
+  -api-allowed-hosts LIST  host names the API answers to besides loopback
+                  names and IP literals (DNS-rebinding protection; * = any)
+  -tls-cert FILE  serve the API over HTTPS (with -tls-key)
+  -tls-key FILE   private key for -tls-cert
+  -plaintext-wallet  allow creating the wallet / node key UNENCRYPTED when no
+                  passphrase is available (also DNAS_WALLET_PLAINTEXT=1)
   -peers LIST     comma-separated seed peer addresses
   -dnsseeds LIST  DNS seed hostnames to bootstrap from when short of peers
   -wallet FILE    wallet key file, created if missing (default "wallet.json")
@@ -195,6 +203,8 @@ Node flags:
   -diskstate      keep accounts in <db>.accounts instead of RAM
                   (replayed from the block log on start)
   -webhook LIST   comma-separated URLs to POST every block/tx event to
+  -webhooksecret S  HMAC-SHA256 secret signing each webhook delivery
+                  (prefer env DNAS_WEBHOOK_SECRET; X-DNAS-Signature header)
   -emptyinterval N  seconds the miner idles before minting an EMPTY block
                   (default 0 = one target block time, currently 60s)
   -apirate N      sustained HTTP API requests per second per client (default 20; 0 = off)
@@ -207,6 +217,14 @@ Node flags:
   -faucet         give coin away via POST /faucet (testnet/regtest only)
   -faucetamount A faucet payout in DNAS (default 10)
   -faucetcooldown N  seconds between payouts to one address or requester (default 60)
+  -faucetpow N    proof-of-work bits a faucet request must carry (default: the
+                  network's — 20 on testnet, 0 on regtest; -1 = off)
+  -faucetbudget A most the faucet pays out per hour, in DNAS, across everyone
+                  (default: the network's — 600 on testnet; "unlimited" = no cap)
+  -faucetlisten ADDR  serve a PUBLIC faucet page and API (only /, /faucet,
+                  /faucet/challenge, /info) on ADDR, with no token; needs -faucet
+  -seeds LIST     static host:port seeds to fall back on when short of
+                  addresses (default: the network's built-in list, if any)
   -sharefactor N  how many times easier a mining share is than a block
   -nodekey FILE   network identity key (default nodekey.json beside -db)
   -loglevel LVL   error | warn | info (default) | debug
@@ -227,7 +245,9 @@ func walletPassphrase() string { return os.Getenv("DNAS_WALLET_PASSPHRASE") }
 
 func runWallet(args []string) {
 	if len(args) == 0 {
-		fmt.Println(`usage: dnas wallet <cmd> [-o FILE] [flags]   (set DNAS_WALLET_PASSPHRASE to encrypt at rest)
+		fmt.Println(`usage: dnas wallet <cmd> [-o FILE] [flags]
+new key files are ENCRYPTED: the passphrase comes from DNAS_WALLET_PASSPHRASE or is
+asked for on the terminal; -plaintext (or DNAS_WALLET_PLAINTEXT=1) opts out
   new                       create a random wallet
   bech32    <address>       convert an address between its two spellings
   address                   print a wallet file's address
@@ -235,6 +255,8 @@ func runWallet(args []string) {
   mnemonic                  create an HD wallet, print its BIP39 backup phrase
   restore   [-index N]      rebuild a wallet file from a mnemonic (read from stdin)
   addresses [-n N]          print the first N HD addresses for a mnemonic (stdin)
+  hd        [-n N]          like addresses, but a blank stdin mints a fresh mnemonic
+                            (stateless; what the TUI and GUI use instead of POST /wallet/hd)
   multisig  -threshold M -pubkeys a,b,c   print an M-of-N multisig address
   sign      -m TEXT | -file F   sign a message, proving you hold the address
   verify    -in SIG [-address A]          check such a signature
@@ -251,7 +273,7 @@ unless -force is given; -index and -account must be below 2^31.`)
 		path, rest := extractFlag(args[1:], "o", "wallet.json")
 		switch args[0] {
 		case "sign":
-			w, err := loadWalletWith(path, walletPassphrase())
+			w, err := loadKeyFile(path)
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -275,8 +297,20 @@ unless -force is given; -index and -account must be below 2^31.`)
 	threshold := fs.Int("threshold", 2, "multisig signature threshold (M)")
 	pubkeys := fs.String("pubkeys", "", "comma-separated member public keys (hex) for multisig")
 	force := fs.Bool("force", false, "with new|mnemonic|restore: overwrite an existing key file holding a DIFFERENT key")
+	plaintext := fs.Bool("plaintext", false, "with new|mnemonic|restore: write the key UNENCRYPTED when no passphrase is set")
 	_ = fs.Parse(args[1:])
-	pass := walletPassphrase()
+	plaintextKeysFlag = plaintextKeysFlag || *plaintext
+	// Commands that only READ a mnemonic from stdin touch no key file, so they
+	// must not ask for a passphrase either.
+	var pass string
+	switch args[0] {
+	case "new", "mnemonic", "restore", "address", "pubkey":
+		p, err := keyPassphrase(*out)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pass = p
+	}
 	// Every level of SLIP-0010 derivation is hardened, which takes the top bit;
 	// a value at or past 2^31 would wrap onto a lower index rather than fail.
 	if *index >= 1<<31 || *account >= 1<<31 {
@@ -285,15 +319,7 @@ unless -force is given; -index and -account must be below 2^31.`)
 
 	// loadFile opens the existing wallet key file, honouring the passphrase.
 	loadFile := func() *wallet.Wallet {
-		var (
-			w   *wallet.Wallet
-			err error
-		)
-		if pass != "" {
-			w, err = wallet.LoadEncrypted(*out, pass)
-		} else {
-			w, err = wallet.Load(*out)
-		}
+		w, _, err := openKeyFileWith(*out, pass)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -306,13 +332,7 @@ unless -force is given; -index and -account must be below 2^31.`)
 		// file is replaced only when it already holds THIS key (re-running a
 		// restore is harmless) or with -force.
 		if _, statErr := os.Stat(*out); statErr == nil && !*force {
-			var existing *wallet.Wallet
-			var lerr error
-			if pass != "" {
-				existing, lerr = wallet.LoadEncrypted(*out, pass)
-			} else {
-				existing, lerr = wallet.Load(*out)
-			}
+			existing, _, lerr := openKeyFileWith(*out, pass)
 			if lerr != nil || existing.Address() != w.Address() {
 				log.Fatalf("%s already exists and holds a different key; refusing to overwrite it "+
 					"(choose another -o, or pass -force if that key is backed up or empty)", *out)
@@ -396,10 +416,43 @@ unless -force is given; -index and -account must be below 2^31.`)
 		if err != nil {
 			log.Fatal(err)
 		}
+		defer hd.Wipe()
 		fmt.Printf("%s\n", derivationLabel(uint32(*account), 0, *legacy))
 		for i := 0; i < *count; i++ {
 			w := deriveAt(hd, uint32(*account), uint32(i), *legacy)
 			fmt.Printf("  [%d] %s\n", i, showAddress(w.Address(), *bech))
+			w.Wipe()
+		}
+
+	case "hd":
+		// The stateless HD helper the TUI and GUI call instead of POST
+		// /wallet/hd: a mnemonic is every key it derives, so it is read from
+		// stdin and never leaves this process. A blank line (or no input) mints
+		// a fresh one. Nothing is written to disk.
+		m := ""
+		if stdinIsTTY() {
+			fmt.Fprint(os.Stderr, "mnemonic to restore (blank = generate): ")
+		}
+		if sc := bufio.NewScanner(os.Stdin); sc.Scan() {
+			m = strings.TrimSpace(sc.Text())
+		}
+		var hd *wallet.HDWallet
+		var err error
+		if m == "" {
+			m, hd, err = wallet.NewHD(128, "")
+		} else {
+			hd, err = wallet.HDFromMnemonic(m, "")
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer hd.Wipe()
+		fmt.Printf("mnemonic: %s\n", m)
+		fmt.Printf("%s\n", derivationLabel(uint32(*account), 0, *legacy))
+		for i := 0; i < *count; i++ {
+			w := deriveAt(hd, uint32(*account), uint32(i), *legacy)
+			fmt.Printf("  [%d] %s\n", i, showAddress(w.Address(), *bech))
+			w.Wipe()
 		}
 
 	case "multisig":
@@ -491,7 +544,12 @@ func runNode(args []string) {
 	_ = fs.String("config", "", "JSON config file (flags override its values)")
 	listen := fs.String("listen", cfg.str("listen", ":3000"), "p2p listen address")
 	advertise := fs.String("advertise", cfg.str("advertise", ""), "address peers should dial us at (default: -listen)")
-	apiAddr := fs.String("api", cfg.str("api", ":8080"), "HTTP API address")
+	apiAddr := fs.String("api", cfg.str("api", api.DefaultAPIAddr), "HTTP API address (loopback by default; a public address needs DNAS_API_TOKEN or -insecure)")
+	insecure := fs.Bool("insecure", cfg.boolean("insecure", false), "allow serving the API on a non-loopback address WITHOUT a token (anyone who reaches it can spend the wallet)")
+	apiHosts := fs.String("api-allowed-hosts", cfg.str("api-allowed-hosts", ""), "comma-separated host names the API answers to besides loopback names and IP literals (DNS-rebinding protection; * = any)")
+	tlsCert := fs.String("tls-cert", cfg.str("tls-cert", ""), "serve the API over HTTPS with this certificate file (with -tls-key)")
+	tlsKey := fs.String("tls-key", cfg.str("tls-key", ""), "private key file for -tls-cert")
+	plaintextWallet := fs.Bool("plaintext-wallet", cfg.boolean("plaintext-wallet", false), "allow creating the wallet and node key UNENCRYPTED when no passphrase is set (also DNAS_WALLET_PLAINTEXT=1)")
 	peersStr := fs.String("peers", cfg.str("peers", ""), "comma-separated seed peer addresses; <pubkey>@host:port pins the node identity the peer must prove")
 	dnsSeeds := fs.String("dnsseeds", cfg.str("dnsseeds", ""), "comma-separated DNS seed hostnames to bootstrap from when short of peers")
 	walletPath := fs.String("wallet", cfg.str("wallet", "wallet.json"), "wallet key file (created if missing)")
@@ -521,6 +579,10 @@ func runNode(args []string) {
 	// next start would apply again.
 	diskState := fs.Bool("diskstate", cfg.boolean("diskstate", false), "keep the account ledger in a file beside -db instead of RAM")
 	webhooks := fs.String("webhook", cfg.str("webhook", ""), "comma-separated URLs to POST every block/tx event to")
+	// The signing secret is best given through the environment, which keeps it
+	// out of `ps`; the flag and config key exist for completeness and override it.
+	webhookSecret := fs.String("webhooksecret", cfg.str("webhooksecret", os.Getenv("DNAS_WEBHOOK_SECRET")),
+		"HMAC-SHA256 secret signing every webhook delivery (prefer env DNAS_WEBHOOK_SECRET)")
 	emptyInterval := fs.Int("emptyinterval", cfg.integer("emptyinterval", 0), "seconds the miner idles before minting an EMPTY block (0 = one target block time)")
 	apiRate := fs.Int("apirate", cfg.integer("apirate", int(api.DefaultAPIRate)), "sustained HTTP API requests per second per client (0 disables the limit)")
 	apiBurst := fs.Int("apiburst", cfg.integer("apiburst", int(api.DefaultAPIBurst)), "HTTP API requests allowed back to back per client")
@@ -531,6 +593,10 @@ func runNode(args []string) {
 	faucet := fs.Bool("faucet", cfg.boolean("faucet", false), "give coin away via POST /faucet (testnet/regtest only)")
 	faucetAmount := fs.String("faucetamount", cfg.str("faucetamount", ""), "faucet payout in DNAS (default 10)")
 	faucetCooldown := fs.Int("faucetcooldown", cfg.integer("faucetcooldown", 0), "seconds between faucet payouts to one address or requester (default 60)")
+	faucetPoW := fs.Int("faucetpow", cfg.integer("faucetpow", 0), "proof-of-work bits a faucet request must carry (0 = the network's default: 20 on testnet, none on regtest; -1 = off)")
+	faucetBudget := fs.String("faucetbudget", cfg.str("faucetbudget", ""), "most the faucet pays out per hour across all requesters, in DNAS (default: the network's; \"unlimited\" = no cap)")
+	faucetListen := fs.String("faucetlisten", cfg.str("faucetlisten", ""), "serve a public faucet page and API on this address, with no token (needs -faucet; testnet/regtest only)")
+	seedsStr := fs.String("seeds", cfg.str("seeds", ""), "comma-separated static host:port seeds to fall back on when short of addresses (default: the network's built-in list)")
 	shareFactor := fs.Int("sharefactor", cfg.integer("sharefactor", 0), "how many times easier a mining share is than a block (default 256)")
 	nodeKey := fs.String("nodekey", cfg.str("nodekey", ""), "network identity key file (default: nodekey.json beside -db); NOT the wallet")
 	logLevelName := fs.String("loglevel", cfg.str("loglevel", "info"), "log verbosity: error, warn, info or debug")
@@ -543,6 +609,18 @@ func runNode(args []string) {
 	signalBits := fs.String("signalbits", cfg.str("signalbits", ""), "version bits this node's miner signals, comma-separated (e.g. 0,2)")
 	stratumAddr := fs.String("stratum", cfg.str("stratum", ""), "listen for pool miners on this address (e.g. :3333); empty disables it")
 	_ = fs.Parse(args)
+	plaintextKeysFlag = plaintextKeysFlag || *plaintextWallet
+
+	// Refuse an API that anyone on the network could spend from, before any
+	// state is created: a node that would serve its wallet to the LAN must not
+	// get as far as making one.
+	apiToken := os.Getenv("DNAS_API_TOKEN")
+	if err := api.CheckBind(*apiAddr, apiToken != "", *insecure); err != nil && !*printConfig {
+		log.Fatal(err)
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatal("-tls-cert and -tls-key must be given together")
+	}
 
 	// Pin any finality checkpoints before syncing, so a block at a checkpointed
 	// height must match and no reorg may fork below it.
@@ -653,12 +731,12 @@ func runNode(args []string) {
 	if *printConfig {
 		printEffectiveConfig(effectiveConfig{
 			Network: core.NetworkName(), Listen: *listen, Advertise: *advertise, API: *apiAddr,
-			Peers: parsePeers(*peersStr), DNSSeeds: parsePeers(*dnsSeeds),
+			Peers: parsePeers(*peersStr), DNSSeeds: parsePeers(*dnsSeeds), Seeds: parsePeers(*seedsStr),
 			NetKey: *netKey, MaxPeers: *maxPeers,
 			Wallet: *walletPath, DB: *dbPath, NodeKey: identityPath,
 			DiskState: diskStateLabel(*diskState, *dbPath),
 			Mine:      *mine, Regtest: *regtest, Dandelion: *dandelion,
-			AddrIndex: *addrIndex, Faucet: *faucet, ShareFactor: *shareFactor,
+			AddrIndex: *addrIndex, Faucet: *faucet, FaucetListen: *faucetListen, ShareFactor: *shareFactor,
 			MempoolMax: *mempoolMax, MinRelayFee: *minRelayFee,
 			APIRate: *apiRate, APIBurst: *apiBurst, Webhooks: parsePeers(*webhooks),
 			Prune: *prune, Offload: *offload,
@@ -671,7 +749,13 @@ func runNode(args []string) {
 		return
 	}
 
-	w, created, err := wallet.LoadOrCreateEncrypted(*walletPath, walletPassphrase())
+	// One passphrase covers the wallet and the node identity; it is asked for
+	// once, and a new file of either kind is encrypted with it (keys.go).
+	keyPass, err := keyPassphrase(*walletPath, identityPath)
+	if err != nil {
+		log.Fatalf("wallet: %v", err)
+	}
+	w, created, err := openKeyFileWith(*walletPath, keyPass)
 	if err != nil {
 		log.Fatalf("wallet: %v", err)
 	}
@@ -684,7 +768,11 @@ func runNode(args []string) {
 	// its public key goes to every peer, and a DNAS address is a hash of a public
 	// key, so sharing the wallet key hands every peer the address holding the coin
 	// (see node/identity.go). It defaults to a file beside the chain.
-	identity, idCreated, err := node.LoadOrCreateIdentity(identityPath, walletPassphrase())
+	idPass := keyPass
+	if enc, _, err := wallet.IsEncryptedFile(identityPath); err == nil && !enc {
+		idPass = "" // an existing plaintext identity opens as what it is
+	}
+	identity, idCreated, err := node.LoadOrCreateIdentity(identityPath, idPass)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -738,6 +826,7 @@ func runNode(args []string) {
 		AdvertiseAddr:  *advertise,
 		Peers:          parsePeers(*peersStr),
 		DNSSeeds:       parsePeers(*dnsSeeds),
+		Seeds:          parsePeers(*seedsStr),
 		NetKey:         *netKey,
 		MaxPeers:       *maxPeers,
 		Mine:           *mine,
@@ -749,7 +838,10 @@ func runNode(args []string) {
 		Faucet:         *faucet,
 		FaucetAmount:   faucetPayout(*faucetAmount),
 		FaucetCooldown: time.Duration(*faucetCooldown) * time.Second,
+		FaucetPoW:      *faucetPoW,
+		FaucetBudget:   faucetBudgetFlag(*faucetBudget),
 		Webhooks:       parsePeers(*webhooks),
+		WebhookSecret:  *webhookSecret,
 		SignalBits:     bits,
 		// How long the miner waits before minting a block with nothing in it.
 		// The default is one target block time, which is right for a real
@@ -776,6 +868,11 @@ func runNode(args []string) {
 	if *faucet {
 		if n.FaucetEnabled() {
 			log.Printf("faucet enabled: %s per request, one per %s", core.FormatAmount(n.FaucetAmount()), n.FaucetCooldown())
+			budget := "no hourly budget"
+			if b := n.FaucetBudget(); b != node.FaucetUnlimited {
+				budget = "budget " + core.FormatAmount(b) + "/hour"
+			}
+			log.Printf("faucet limits: proof of work %d bits, %s, cooldown per /24 or /48", n.FaucetPoWBits(), budget)
 		} else {
 			log.Printf("faucet requested but unavailable on %s", core.NetworkName())
 		}
@@ -789,15 +886,40 @@ func runNode(args []string) {
 		}
 	}
 
-	srv := api.New(n)
+	srv := api.NewWithToken(n, apiToken)
 	srv.SetRateLimit(float64(*apiRate), float64(*apiBurst))
+	srv.SetAllowedHosts(parsePeers(*apiHosts))
+	if !api.BindIsLoopback(*apiAddr) {
+		if apiToken == "" {
+			node.Warnf("API is reachable from the network with NO token (-insecure)",
+				"addr", *apiAddr, "impact", "anyone who can reach it can spend this node's wallet")
+		} else if *tlsCert == "" {
+			node.Warnf("API is reachable from the network over plain HTTP",
+				"addr", *apiAddr, "impact", "the bearer token travels in the clear; consider -tls-cert/-tls-key")
+		}
+	}
 	if *apiRate <= 0 {
 		node.Infof("API rate limit disabled", "note", "any client may make unlimited requests")
 	}
 	if srv.AuthEnabled() {
 		node.Infof("API writes require a bearer token", "env", "DNAS_API_TOKEN")
 	}
-	go srv.Start(*apiAddr)
+	go srv.StartTLS(*apiAddr, *tlsCert, *tlsKey)
+
+	// The hosted faucet is a separate listener with its own four routes, so it
+	// can face the internet while the wallet API stays on loopback.
+	if *faucetListen != "" {
+		site, err := api.NewFaucetSite(n)
+		if err != nil {
+			log.Fatalf("faucet: %v", err)
+		}
+		node.Infof("public faucet listening", "addr", *faucetListen, "routes", "/ /faucet /faucet/challenge /info")
+		go func() {
+			if err := site.HTTPServer(*faucetListen).ListenAndServe(); err != nil {
+				log.Fatalf("faucet listener: %v", err)
+			}
+		}()
+	}
 
 	// Clean shutdown: stop mining, close peers, flush the chain store.
 	var once sync.Once
@@ -846,6 +968,23 @@ func faucetPayout(s string) uint64 {
 	amount, err := core.ParseAmount(s)
 	if err != nil {
 		log.Fatalf("bad -faucetamount: %v", err)
+	}
+	return amount
+}
+
+// faucetBudgetFlag parses -faucetbudget: an amount in DNAS, "unlimited", or
+// empty for the network's default.
+func faucetBudgetFlag(s string) uint64 {
+	s = strings.TrimSpace(s)
+	switch strings.ToLower(s) {
+	case "":
+		return 0
+	case "unlimited", "none", "off":
+		return node.FaucetUnlimited
+	}
+	amount, err := core.ParseAmount(s)
+	if err != nil || amount == 0 {
+		log.Fatalf("bad -faucetbudget %q: want an amount in DNAS or \"unlimited\"", s)
 	}
 	return amount
 }

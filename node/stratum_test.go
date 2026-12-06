@@ -293,3 +293,243 @@ func TestPoolAccountingSurvivesARestart(t *testing.T) {
 		t.Errorf("reorg counters were restored; they describe this run, not the last one")
 	}
 }
+
+// errCode extracts the numeric code of a Stratum error reply (0 if none).
+func errCode(m map[string]any) int {
+	e, ok := m["error"].([]any)
+	if !ok || len(e) == 0 {
+		return 0
+	}
+	f, _ := e[0].(float64)
+	return int(f)
+}
+
+// reply reads past pushes to the next answer (a message with a non-null id).
+func (c *stratumClient) reply() map[string]any {
+	c.t.Helper()
+	for i := 0; i < 50; i++ {
+		if m := c.next(); m["id"] != nil {
+			return m
+		}
+	}
+	c.t.Fatal("no reply within 50 messages")
+	return nil
+}
+
+// subscribeAndAuthorize runs the opening of a session and consumes the first job.
+func subscribeAndAuthorize(t *testing.T, c *stratumClient, addr string) {
+	t.Helper()
+	c.call(1, "mining.subscribe", "dnas-test/1")
+	if got := c.reply(); got["result"] == nil {
+		t.Fatalf("subscribe refused: %+v", got)
+	}
+	c.call(2, "mining.authorize", addr, "x")
+	if got := c.reply(); got["result"] != true {
+		t.Fatalf("authorize refused: %+v", got)
+	}
+	c.nextNotify("mining.notify")
+}
+
+// onlySession runs f against the server side of the one session in a test.
+func onlySession(t *testing.T, n *Node, f func(*stratumConn)) {
+	t.Helper()
+	n.stratum.mu.Lock()
+	var conns []*stratumConn
+	for sc := range n.stratum.conns {
+		conns = append(conns, sc)
+	}
+	n.stratum.mu.Unlock()
+	if len(conns) != 1 {
+		t.Fatalf("%d server sessions, want 1", len(conns))
+	}
+	conns[0].stateMu.Lock()
+	defer conns[0].stateMu.Unlock()
+	f(conns[0])
+}
+
+// The template is built once per tip, not once per session: with many miners
+// connected, rebuilding the same block for each was the dominant cost of a tip
+// change.
+func TestStratumTemplateBuiltOncePerTip(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	var cs []*stratumClient
+	for i := 0; i < 4; i++ {
+		c := dialStratum(t, n)
+		subscribeAndAuthorize(t, c, miner.Address())
+		cs = append(cs, c)
+	}
+	if b := n.stratum.templateBuilds(); b != 1 {
+		t.Fatalf("4 sessions on one tip built %d templates, want 1", b)
+	}
+	if _, err := n.Generate(1); err != nil {
+		t.Fatal(err)
+	}
+	want := n.Chain().Height() + 1
+	for _, c := range cs {
+		for {
+			params := c.nextNotify("mining.notify")
+			_, blk, _ := jobFrom(t, params)
+			if blk.Index == want {
+				if params[3] != true {
+					t.Fatal("job for a new tip was not marked clean")
+				}
+				break
+			}
+		}
+	}
+	if b := n.stratum.templateBuilds(); b != 2 {
+		t.Fatalf("one tip change built %d templates in total, want 2", b)
+	}
+}
+
+// Sessions sharing one template still search distinct spaces, and deriving a
+// job never writes a session's extranonce into the shared template.
+func TestStratumSharedTemplateKeepsExtranoncesDistinct(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	a, b := dialStratum(t, n), dialStratum(t, n)
+	subscribeAndAuthorize(t, a, miner.Address())
+	c := b
+	c.call(1, "mining.subscribe")
+	c.reply()
+	c.call(2, "mining.authorize", miner.Address())
+	c.reply()
+	_, jb, _ := jobFrom(t, c.nextNotify("mining.notify"))
+	if b := n.stratum.templateBuilds(); b != 1 {
+		t.Fatalf("two sessions on one tip built %d templates", b)
+	}
+	base, err := n.stratum.template()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(base.Transactions[0].Memo, "xn") {
+		t.Fatalf("shared template carries a session extranonce: %q", base.Transactions[0].Memo)
+	}
+	if jb.MerkleRoot == base.MerkleRoot {
+		t.Fatal("a session's job has the shared template's merkle root: no extranonce applied")
+	}
+}
+
+func TestStratumRequiresSubscribeFirst(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	c := dialStratum(t, n)
+
+	c.call(1, "mining.authorize", miner.Address(), "x")
+	if got := c.reply(); got["result"] == true || errCode(got) != 25 {
+		t.Fatalf("authorize before subscribe was not refused as unsubscribed: %+v", got)
+	}
+	c.call(2, "mining.submit", miner.Address(), "job", "00")
+	if got := c.reply(); got["result"] == true || errCode(got) != 25 {
+		t.Fatalf("submit before subscribe was not refused as unsubscribed: %+v", got)
+	}
+	// Subscribing then authorizing still works on the same session.
+	subscribeAndAuthorize(t, c, miner.Address())
+}
+
+func TestStratumAllowsOneAuthorizePerSession(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	other, _ := wallet.New()
+	c := dialStratum(t, n)
+	subscribeAndAuthorize(t, c, miner.Address())
+
+	c.call(3, "mining.authorize", other.Address(), "x")
+	if got := c.reply(); got["result"] == true {
+		t.Fatal("a second authorize was accepted")
+	}
+	onlySession(t, n, func(sc *stratumConn) {
+		if sc.address != miner.Address() {
+			t.Fatalf("a refused re-authorize moved credit to %s", sc.address)
+		}
+	})
+}
+
+// Repeated failed authorizations end the session.
+func TestStratumDropsAfterRepeatedBadAuthorize(t *testing.T) {
+	n := startStratumNode(t)
+	c := dialStratum(t, n)
+	c.call(1, "mining.subscribe")
+	c.reply()
+	for i := 0; i < stratumMaxAuthAttempts; i++ {
+		c.call(2+i, "mining.authorize", "nope", "x")
+		c.reply()
+	}
+	if c.rd.Scan() {
+		t.Fatalf("session survived %d failed authorizations: %s", stratumMaxAuthAttempts, c.rd.Text())
+	}
+	if err := c.rd.Err(); err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatal("session was not closed by the server")
+		}
+	}
+}
+
+// Submits are rate-limited per session: a burst past the bucket is answered
+// with an error, and a sustained flood ends the session.
+func TestStratumRateLimitsSubmits(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	c := dialStratum(t, n)
+	subscribeAndAuthorize(t, c, miner.Address())
+
+	burst := int(stratumSubmitBurst) + 10
+	for i := 0; i < burst; i++ {
+		c.call(100+i, "mining.submit", miner.Address(), "no-such-job", "ff")
+	}
+	limited := 0
+	for i := 0; i < burst; i++ {
+		if errCode(c.reply()) == 26 {
+			limited++
+		}
+	}
+	if limited == 0 {
+		t.Fatalf("%d back-to-back submits were never rate limited", burst)
+	}
+
+	// Keep flooding: past the strike limit the server hangs up.
+	for i := 0; i < stratumSubmitStrikes+10; i++ {
+		line := fmt.Sprintf(`{"id":%d,"method":"mining.submit","params":["%s","x","ff"]}`+"\n", 1000+i, miner.Address())
+		if _, err := c.conn.Write([]byte(line)); err != nil {
+			return // already closed: dropped
+		}
+	}
+	for c.rd.Scan() {
+	}
+	// Reaching EOF (rather than the read deadline) means the server closed it.
+	if err := c.rd.Err(); err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatal("a submit flood did not end the session")
+		}
+	}
+}
+
+// The periodic tick re-checks the tip, so a tip change whose event was dropped
+// still reaches miners — as a CLEAN job, since old work can no longer win.
+func TestStratumTickCatchesAMissedTipChange(t *testing.T) {
+	n := startStratumNode(t)
+	miner, _ := wallet.New()
+	c := dialStratum(t, n)
+	subscribeAndAuthorize(t, c, miner.Address())
+	before := n.stratum.templateBuilds()
+
+	// The tip the job loop last pushed for is stale: as if the event was lost.
+	tip := n.stratum.refresh("stale-tip")
+	if tip != n.Chain().Tip().Hash {
+		t.Fatalf("refresh reported tip %s", tip)
+	}
+	if params := c.nextNotify("mining.notify"); params[3] != true {
+		t.Fatal("a tip change found by the tick was pushed as a non-clean job")
+	}
+
+	// Same tip: a routine refresh, rebuilt once (to pick up new transactions),
+	// not clean.
+	n.stratum.refresh(tip)
+	if params := c.nextNotify("mining.notify"); params[3] != false {
+		t.Fatal("a routine refresh was marked clean")
+	}
+	if got := n.stratum.templateBuilds() - before; got != 1 {
+		t.Fatalf("the two refreshes built %d templates, want 1 (the routine refresh only)", got)
+	}
+}
