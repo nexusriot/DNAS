@@ -269,6 +269,22 @@ benchmarks found in them.
 
 ### CI / testing
 
+- **Go 1.27.** Every module, both workspaces (`go.work`, `tui/go.work`), the CI
+  and nightly jobs (`go-version: "1.27"`, the newest 1.27.x patch) and the RPM
+  spec move from 1.26. The e2e container builds on `golang:1.27-alpine` and runs
+  on `alpine:3.25`, both still pinned by multi-arch digest. golangci-lint
+  v2.15.0, govulncheck v1.10.0, the pinned GitHub Actions and PyQt6 6.12.1 were
+  already the latest releases.
+- **TUI on bubbletea v2.2.0 and lipgloss v2.1.1** (`charm.land/...`; lipgloss
+  v1 is deprecated), with every other TUI dependency at its latest. This
+  replaces Dependabot's v1 bump. v2 changes how keys and pastes arrive: keys
+  are matched by `KeyPressMsg` code and text, a bracketed paste arrives as its
+  own `PasteMsg` (pasting an address or `dnas:` URI into a prompt still works;
+  control characters, including a pasted newline sent as `\r`, become spaces),
+  and the alternate screen is set on the view. `TestPromptInputUnderBubbleteaV2`
+  covers the input handling; a run in a real terminal (tmux) checked drawing,
+  typing, bracketed paste and quitting.
+
 - **The e2e suite no longer leaks its binary.** `TestMain` ended in
   `os.Exit(m.Run())`, which skips cleanup, so every run left a ~13 MB
   `dnas-e2e-bin*` directory in the temp dir (45 of them, 583 MB, in a day of

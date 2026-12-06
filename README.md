@@ -473,7 +473,7 @@ The quickest path is the **Makefile**:
 
 ```sh
 make build          # compile the wasm bundle + dnas + dnas-tui into bin/
-                    # (needs Go 1.26+, the version every go.mod pins)
+                    # (needs Go 1.27+, the version every go.mod pins)
 make wasm           # just the browser verification bundle (api/wasmdist/)
 make test           # go tests (all modules + tui) + the GUI tests
 make test-race      # the same under the race detector

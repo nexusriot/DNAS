@@ -1,7 +1,8 @@
 # dnas-tui
 
 A terminal client for a DNAS node, built with
-[bubbletea](https://github.com/charmbracelet/bubbletea) + lipgloss. It talks only
+[bubbletea v2](https://github.com/charmbracelet/bubbletea) + lipgloss v2
+(`charm.land/bubbletea/v2`, `charm.land/lipgloss/v2`). It talks only
 to the node's HTTP API, so it works against any local or remote node.
 
 This is a **standalone module** (it has external dependencies and imports no

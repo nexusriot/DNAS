@@ -18,9 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 const coin = 100_000_000
@@ -187,16 +188,36 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case detailMsg:
 		m.status, m.detail = msg.status, msg.detail
 		return m, fetch(m.c, m.wallet)
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
+	case tea.PasteMsg:
+		// v2 delivers a bracketed paste as its own message rather than as key
+		// runes. Pasting an address or a dnas: URI into a prompt is the common
+		// case, so it goes into the input like typing would.
+		if m.mode != modeNormal {
+			m.input += pasteText(msg.Content)
+		}
+		return m, nil
 	}
 	return m, nil
 }
 
-func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+// pasteText makes pasted text safe for a one-line prompt: every control
+// character becomes a space. Terminals send a pasted newline as \r as often as
+// \n, and a \r left in the input moves the cursor when the prompt is drawn.
+func pasteText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func (m model) handleKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.mode != modeNormal {
-		switch k.Type {
-		case tea.KeyEsc:
+		switch k.Code {
+		case tea.KeyEscape:
 			m.mode, m.input = modeNormal, ""
 		case tea.KeyEnter:
 			in, mode := strings.TrimSpace(m.input), m.mode
@@ -209,8 +230,10 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeySpace:
 			m.input += " "
 		default:
-			if len(k.Runes) > 0 {
-				m.input += string(k.Runes)
+			// Text is set only for keys that type something; arrows, function
+			// keys and ctrl combinations leave it empty.
+			if k.Text != "" {
+				m.input += k.Text
 			}
 		}
 		return m, nil
@@ -364,7 +387,15 @@ func pollWatch(c *Client, hash string) tea.Cmd {
 	}
 }
 
-func (m model) View() string {
+// View renders the screen in the terminal's alternate buffer.
+func (m model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	return v
+}
+
+// render is the screen's text. Kept apart from View so tests can read it.
+func (m model) render() string {
 	var b strings.Builder
 	fmt.Fprintln(&b, titleStyle.Render("⛓ DNAS")+dimStyle.Render("  terminal client — "+m.c.base))
 
@@ -552,7 +583,7 @@ func main() {
 		defer cancel()
 	}
 
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

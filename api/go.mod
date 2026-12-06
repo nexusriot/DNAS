@@ -1,6 +1,6 @@
 module github.com/nexusriot/DNAS/api
 
-go 1.26
+go 1.27
 
 require (
 	github.com/nexusriot/DNAS/core v0.0.0

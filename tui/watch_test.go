@@ -96,7 +96,7 @@ func TestWatchPanelRendersEachState(t *testing.T) {
 		m := base
 		st := tc.state
 		m.watch = &st
-		out := m.View()
+		out := m.render()
 		if !strings.Contains(out, "watching") {
 			t.Fatalf("status %q: the watch panel is missing", tc.state.status)
 		}
@@ -105,7 +105,7 @@ func TestWatchPanelRendersEachState(t *testing.T) {
 		}
 	}
 	// With nothing being watched the panel is absent entirely.
-	if strings.Contains(base.View(), "watching") {
+	if strings.Contains(base.render(), "watching") {
 		t.Error("the watch panel is shown when nothing is being watched")
 	}
 }

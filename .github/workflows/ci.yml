@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26" # matches the go directive in every module's go.mod
+          go-version: "1.27" # matches the go directive in every module's go.mod
 
       - name: gofmt
         run: |
@@ -60,11 +60,11 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # "1.26" resolves to the newest 1.26.x patch, which matters here:
+          # "1.27" resolves to the newest 1.27.x patch, which matters here:
           # govulncheck reports standard-library advisories against the
           # toolchain doing the scan, so an old patch release would fail for
           # reasons that have nothing to do with this repository.
-          go-version: "1.26"
+          go-version: "1.27"
 
       # Both tools run through `go run tool@version` at the versions pinned in
       # the Makefile, so this job and a local `make lint` cannot disagree.
@@ -82,7 +82,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       # benchmarks/baseline.txt is recorded on a developer machine; a shared
       # runner is noisier and usually slower, so the tripwire is loosened from
@@ -104,7 +104,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: verify-reproducible
         run: make verify-reproducible
@@ -162,7 +162,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: cross-compiled tarballs (linux/amd64 + linux/arm64)
         run: make dist

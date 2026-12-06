@@ -23,8 +23,8 @@
 #     outside it, or leave a byte behind outside the tmpfs.
 #
 # Bumping the toolchain or the runtime base is deliberate: change the tag, then
-#   docker pull golang:1.26-alpine
-#   docker image inspect golang:1.26-alpine --format '{{index .RepoDigests 0}}'
+#   docker pull golang:1.27-alpine
+#   docker image inspect golang:1.27-alpine --format '{{index .RepoDigests 0}}'
 # and paste the digest here. Digests are multi-arch manifest lists, so amd64 and
 # arm64 hosts both resolve from the same pin.
 #
@@ -32,7 +32,7 @@
 # from the network, off a floating tag, before the build even starts.
 
 # --- build stage: compile the product and the suite that drives it ------------
-FROM golang:1.26-alpine@sha256:28d89ee9cc0ff9fec75c82ca201e6bf7fdf9a679d4b7b24dfa04f2bb766bb468 AS build
+FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
@@ -55,7 +55,7 @@ RUN go build -trimpath -ldflags "-s -w -X main.version=$(tr -d ' \t\n\r' < VERSI
     && go test -c -trimpath -tags e2e -o /out/dnas-e2e ./e2e
 
 # --- runtime stage: the two binaries, nothing else ----------------------------
-FROM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 COPY --from=build /out/dnas /usr/local/bin/dnas
 COPY --from=build /out/dnas-e2e /usr/local/bin/dnas-e2e

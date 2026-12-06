@@ -17,7 +17,7 @@ License:        MIT
 URL:            https://github.com/nexusriot/DNAS
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  golang >= 1.26
+BuildRequires:  golang >= 1.27
 Requires(pre):  shadow-utils
 Recommends:     python3, python3-qt6
 

@@ -1,4 +1,4 @@
-go 1.26
+go 1.27
 
 // The tui/ client is intentionally not listed here: it has external
 // dependencies (bubbletea, lipgloss) and imports no DNAS module, so it builds as
