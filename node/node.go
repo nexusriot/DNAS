@@ -414,11 +414,12 @@ func (n *Node) Start() {
 		Infof("bootstrapped from static seeds", "addresses", added)
 	}
 	n.fillOutbound()
-	go n.peerLoop()     // keeps the outbound set full and diverse as peers come and go
-	go n.compactLoop()  // rewrites the pruned block store off the hot path
-	go n.auditLoop()    // re-derives the ledger on a schedule (see audit.go); returns at once when off
-	go n.timeSyncLoop() // keeps timestamp validation in step with peers' clocks
-	go n.syncLoop()     // times out unanswered block requests and keeps ranges in flight
+	go n.peerLoop()                     // keeps the outbound set full and diverse as peers come and go
+	go n.compactLoop()                  // rewrites the pruned block store off the hot path
+	go n.auditLoop()                    // re-derives the ledger on a schedule (see audit.go); returns at once when off
+	go n.timeSyncLoop()                 // keeps timestamp validation in step with peers' clocks
+	go n.syncLoop()                     // times out unanswered block requests and keeps ranges in flight
+	go n.poolSaveLoop(poolSaveInterval) // share accounting survives a crash, not just a clean stop
 	if n.webhooks != nil {
 		go n.webhooks.run()
 		Infof("webhooks enabled", "urls", len(n.webhooks.urls))
@@ -1128,7 +1129,19 @@ func (n *Node) handleMessage(p *peer, m Message) {
 		// light client cross-checking its tip (FetchHeadersAfter) learns "you
 		// are at my tip" from an empty batch at From, where silence would only
 		// look like a dead peer. A node receiving an empty batch ignores it.
-		p.send(Message{Type: MsgHeaders, From: from, Headers: n.chain.HeadersFrom(from, maxHeadersBatch)})
+		//
+		// It is charged to the upload budget like every other answer that is
+		// far larger than its request. Unbudgeted, a peer that asked at the
+		// message rate and read slowly had a few hundred megabytes of header
+		// batches queued for it before the queue filled. A peer over budget
+		// gets silence: an empty batch would say "you are at my tip", which is
+		// not true and is not what is being said.
+		if !n.uploadOpen(p) {
+			return
+		}
+		hs := n.chain.HeadersFrom(from, maxHeadersBatch)
+		n.chargeUpload(p, len(hs)*headerUploadBytes)
+		p.send(Message{Type: MsgHeaders, From: from, Headers: hs})
 
 	case MsgHeaders:
 		n.onHeaders(p, m.Headers)
@@ -1286,15 +1299,19 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	// other batch is unsolicited — it neither clears the request (which would
 	// hide a peer that is stalling the range we actually asked for) nor gets
 	// buffered.
-	if !n.matchRequest(p, blocks) {
+	took, ok := n.matchRequest(p, blocks)
+	if !ok {
 		Debugf("ignored unsolicited blocks", "peer", short(p.id), "from", blocks[0].Index, "count", len(blocks))
 		return
 	}
 	more := len(blocks) >= maxBlocksBatch
+	asked := blocks[0].Index
 
 	// The next range of a fork suffix we are already holding from this peer.
 	if fork, suffix, ok := n.continueFork(p, blocks); ok {
-		n.tryFork(p, fork, suffix, blocks, more)
+		if n.tryFork(p, fork, suffix, blocks, more) {
+			n.creditDelivery(p, len(blocks), took)
+		}
 		return
 	}
 	// Blocks we already hold — a range that was also asked of a second peer,
@@ -1312,6 +1329,7 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 		held++
 	}
 	if held == len(blocks) {
+		n.creditDelivery(p, held, took)
 		n.requestMoreBlocks()
 		return
 	}
@@ -1322,7 +1340,10 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	}
 	if first <= n.chain.Height() {
 		// Fork suffix: reorg from the common ancestor (first-1).
-		n.tryFork(p, first-1, blocks, blocks, more)
+		if n.tryFork(p, first-1, blocks, blocks, more) {
+			held += len(blocks)
+		}
+		n.creditDelivery(p, held, took)
 		return
 	}
 
@@ -1331,10 +1352,13 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 	// before the one before it; the orphan pool holds those until their parent
 	// lands rather than throwing away a download we already paid for.
 	applied, buffered := 0, 0
+	var malformed error
 	for i := range blocks {
 		if err := n.chain.AddBlock(blocks[i]); err != nil {
 			if n.bufferOrphan(blocks[i], p) || n.orphans.holds(blocks[i].Hash) {
 				buffered++
+			} else if malformed == nil {
+				malformed = blockSelfCheck(blocks[i])
 			}
 			continue
 		}
@@ -1342,9 +1366,22 @@ func (n *Node) onBlocks(p *peer, blocks []core.Block) {
 		p.noteBest(blocks[i].Index)
 		applied++
 	}
+	// The rate is fed by what this peer's answer was worth, before the orphan
+	// pool adds blocks other peers delivered.
+	n.creditDelivery(p, held+applied+buffered, took)
 	applied += n.connectOrphans()
 	if applied == 0 {
 		if buffered == 0 {
+			// Nothing in the answer was usable. A block that is wrong on its own
+			// terms is misbehaviour and scored as such. One that is merely not
+			// ours to connect (the peer is on another branch, or our tip moved
+			// under the request) is not — but the peer is still the wrong one to
+			// ask for this range again, and its answer earns it no standing.
+			n.noteUselessDelivery(p, asked)
+			if malformed != nil {
+				n.misbehaving(p, banInvalidBlock, "invalid block in a requested range: "+malformed.Error())
+				return
+			}
 			p.send(n.getHeadersMsg()) // our tip moved under us; re-sync
 		} else {
 			n.requestMoreBlocks() // keep the other windows moving
@@ -1388,6 +1425,7 @@ func (n *Node) removePeer(p *peer) {
 	n.clearRequest(p) // whatever we asked it for will have to come from someone else
 	n.forgetScore(p)
 	n.dropFork(p)
+	n.refetchPending(p) // blocks it was supplying compactly are fetched in full elsewhere
 	n.txReq.forget(p)
 	n.orphans.dropSource(p.id)
 	p.close()
@@ -1508,7 +1546,11 @@ func (n *Node) onBlockReceived(p *peer, b core.Block) {
 	// hash a block CLAIMS; marking first let a peer send an empty body under
 	// the hash of the real next block, after which the genuine block — pushed,
 	// pulled or compact — was dropped as a duplicate.
-	if err := b.SelfValid(); err != nil {
+	//
+	// The check includes "no transaction twice" (see blockSelfCheck): without
+	// it a padded copy of the real block passed here under the real hash, was
+	// marked seen, failed to connect, and the genuine block was then dropped.
+	if err := blockSelfCheck(b); err != nil {
 		n.misbehaving(p, banInvalidBlock, "invalid block: "+err.Error())
 		return
 	}

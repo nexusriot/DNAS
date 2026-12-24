@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,7 +112,30 @@ func (c *channelFile) refundArmed() bool {
 	if c.Refund == nil {
 		return false
 	}
+	// And it has to be THE refund — see sameChannelTx. A receiver's signature on
+	// a transaction that differs from it in any signed field arms nothing.
+	if sameChannelTx(*c.Refund, c.buildRefund()) != nil {
+		return false
+	}
 	return verifyChannelSignature(*c.Refund, c.receiverPubKey())
+}
+
+// sameChannelTx reports whether a transaction handed over by the counterparty
+// is, in every field a signature covers, the one this side would have built.
+//
+// Checking fields one at a time is how a field gets missed, and here a missed
+// field is money: a refund with an Expiry at or below its own LockUntil carries
+// a perfectly good signature and can never be mined, as can a settlement that
+// names a fee payer who will not sign or an asset the channel does not hold.
+// The channel file already determines both transactions completely, so the only
+// safe question is whether the bytes to be signed are identical.
+func sameChannelTx(got, want core.Transaction) error {
+	if !bytes.Equal(got.SigningMessage(), want.SigningMessage()) {
+		return errors.New("it is not the transaction this channel defines: some signed field " +
+			"(expiry, fee payer, asset, memo, outputs…) differs, and a transaction that differs " +
+			"may be one that can never be mined")
+	}
+	return nil
 }
 
 // spendable is what a closing transaction may distribute: the capacity less the
@@ -345,6 +369,9 @@ func checkSettlement(c *channelFile, tx core.Transaction, paid uint64) error {
 
 	var toReceiver, total uint64
 	for _, o := range tx.Outputs {
+		if total+o.Amount < total {
+			return errors.New("settlement outputs overflow")
+		}
 		total += o.Amount
 		if o.To == c.Receiver {
 			toReceiver += o.Amount
@@ -365,6 +392,15 @@ func checkSettlement(c *channelFile, tx core.Transaction, paid uint64) error {
 	if paid < c.Paid {
 		return fmt.Errorf("settlement pays %s, less than the %s already promised — a channel only moves one way",
 			core.FormatAmount(paid), core.FormatAmount(c.Paid))
+	}
+	// Everything above names a specific way to be cheated; this catches the
+	// rest. The settlement for `paid` is fully determined by the channel.
+	want, err := c.buildSettlement(paid)
+	if err != nil {
+		return err
+	}
+	if err := sameChannelTx(tx, want); err != nil {
+		return fmt.Errorf("settlement refused: %w", err)
 	}
 	if !verifyChannelSignature(tx, c.senderPubKey()) {
 		return errors.New("settlement does not carry the sender's signature")
@@ -411,6 +447,12 @@ func checkRefund(c *channelFile, tx core.Transaction) error {
 	if tx.Outputs[0].Amount != c.spendable() {
 		return fmt.Errorf("refund returns %s, not the %s the channel would hold",
 			core.FormatAmount(tx.Outputs[0].Amount), core.FormatAmount(c.spendable()))
+	}
+	// What the receiver signed must be exactly the refund this channel defines.
+	// A countersigned refund that had been altered first — given an expiry it
+	// can never meet, say — is a valid signature on a worthless transaction.
+	if err := sameChannelTx(tx, c.buildRefund()); err != nil {
+		return fmt.Errorf("refund refused: %w", err)
 	}
 	// The receiver's signature is the entire point: without it the funder holds a
 	// transaction that can never be completed, and the capacity would be hostage.

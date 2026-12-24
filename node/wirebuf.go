@@ -120,6 +120,21 @@ func (r *rbuf) count() int {
 	return int(n)
 }
 
+// maxPrealloc is the most elements a decoder reserves room for on the strength
+// of a count alone. count() bounds a claim by the bytes remaining, but an
+// element in memory is far larger than its smallest encoding: a megabyte frame
+// claiming a million transactions used to reserve a third of a gigabyte before
+// the first one failed to decode. Past this the slice grows as elements
+// actually arrive, which costs the sender real bytes.
+const maxPrealloc = 1024
+
+func prealloc(n int) int {
+	if n > maxPrealloc {
+		return maxPrealloc
+	}
+	return n
+}
+
 func (r *rbuf) blob() []byte {
 	n := r.u64()
 	if r.err != nil {
@@ -139,7 +154,7 @@ func (r *rbuf) strs() []string {
 	if r.err != nil {
 		return nil
 	}
-	out := make([]string, 0, n)
+	out := make([]string, 0, prealloc(n))
 	for i := 0; i < n; i++ {
 		out = append(out, r.str())
 		if r.err != nil {
@@ -154,7 +169,7 @@ func (r *rbuf) txs() ([]core.Transaction, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	out := make([]core.Transaction, 0, n)
+	out := make([]core.Transaction, 0, prealloc(n))
 	for i := 0; i < n; i++ {
 		raw := r.blob()
 		if r.err != nil {
@@ -174,7 +189,7 @@ func (r *rbuf) blocks() ([]core.Block, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	out := make([]core.Block, 0, n)
+	out := make([]core.Block, 0, prealloc(n))
 	for i := 0; i < n; i++ {
 		raw := r.blob()
 		if r.err != nil {
@@ -216,7 +231,7 @@ func (r *rbuf) filters() []core.BlockFilter {
 	if r.err != nil {
 		return nil
 	}
-	out := make([]core.BlockFilter, 0, n)
+	out := make([]core.BlockFilter, 0, prealloc(n))
 	for i := 0; i < n; i++ {
 		var f core.BlockFilter
 		f.Index = r.u64()

@@ -126,6 +126,15 @@ func secureHandshake(conn net.Conn, psk []byte) (*secureConn, []byte, error) {
 	if !hmac.Equal(peerMAC, hmacSum(psk, peerVer, peerPub, peerSalt)) {
 		return nil, nil, errors.New("peer authentication failed (wrong network key)")
 	}
+	// Our own public key coming back is our own handshake coming back: a
+	// reflection. It carries a valid MAC (it is our message), and both
+	// directions would then derive the same key, so our own identity frame
+	// decrypts and "proves" the far end is this node — after which the dialed
+	// address was struck off as a self-alias until restart. Whatever answered
+	// with an echo is not a peer.
+	if bytes.Equal(peerPub, pub) {
+		return nil, nil, errors.New("peer echoed our own handshake")
+	}
 	version, err := negotiateTransport(ver[0], peerVer[0])
 	if err != nil {
 		return nil, nil, err

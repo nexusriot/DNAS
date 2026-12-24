@@ -228,6 +228,19 @@ func authenticateBlock(b core.Block, hdr core.Header) error {
 	if core.MerkleRoot(b.Transactions) != hdr.MerkleRoot {
 		return fmt.Errorf("block %d transactions do not match the header merkle root", hdr.Index)
 	}
+	// The merkle root alone does not pin the transaction LIST: an odd layer
+	// duplicates its last node, so [a b c] and [a b c c] fold to the same root.
+	// A server could hand over a real block with a payment repeated and every
+	// consumer that sums outputs would count it twice. No valid block holds the
+	// same transaction twice (each spends a nonce), so a repeat is a forgery.
+	seen := make(map[string]struct{}, len(b.Transactions))
+	for _, tx := range b.Transactions {
+		h := tx.Hash()
+		if _, dup := seen[h]; dup {
+			return fmt.Errorf("block %d body repeats transaction %s, which no valid block does", hdr.Index, short(h))
+		}
+		seen[h] = struct{}{}
+	}
 	return nil
 }
 

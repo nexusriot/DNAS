@@ -25,7 +25,15 @@ func TestAcceptablePeerAddrScopes(t *testing.T) {
 		{"127.0.0.1:3000", "10.0.0.9", false},         // ...but not our loopback
 		{"127.0.0.1:3000", "127.0.0.1", true},         // local test networks keep working
 		{"203.0.113.7:3000", "127.0.0.1", true},       // a local peer may name public addresses
-		{"seed.example.org:3000", "198.51.100.1", true},
+		// A name cannot be held to the scope rule without resolving it, so a
+		// peer on the internet may not gossip one at all; a peer on a private
+		// network still may (a compose-file testnet finds itself by name).
+		{"seed.example.org:3000", "198.51.100.1", false},
+		{"localhost:6379", "198.51.100.1", false},
+		{"node2:3000", "10.0.0.9", true},
+		{"localhost:6379", "10.0.0.9", false},
+		{"db.localhost:6379", "10.0.0.9", false},
+		{"localhost:3000", "127.0.0.1", true},
 		{"127.0.0.1:3000", "", false}, // unknown source is held to the public rule
 	}
 	for _, c := range cases {

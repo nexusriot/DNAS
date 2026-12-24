@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -265,6 +266,20 @@ func channelFund(args []string) {
 	if err != nil {
 		log.Fatalf("could not prove your account state: %v", err)
 	}
+	// Every channel transaction is signed for nonce 0 of the channel address,
+	// and that address is derived from the two keys alone. If these two parties
+	// have used a channel before, its close already spent nonce 0 — and then the
+	// refund and every settlement of THIS channel are invalid forever, and coin
+	// sent to the address is held by a 2-of-2 with nothing pre-signed. Coin
+	// already sitting there is no better: an old channel's settlement could
+	// still take it.
+	chAcc, err := provenAccount(base, c.Address)
+	if err != nil {
+		log.Fatalf("could not prove the channel account's state: %v", err)
+	}
+	if err := checkChannelFresh(chAcc); err != nil {
+		log.Fatalf("refusing to fund %s: %v", short(c.Address), err)
+	}
 	fundingFee := c.Fee
 	if acc.Balance < c.Capacity+fundingFee {
 		log.Fatalf("insufficient balance: have %s, need %s",
@@ -286,6 +301,42 @@ func channelFund(args []string) {
 	}
 	fmt.Printf("funded %s with %s (tx %s)\n", short(c.Address), core.FormatAmount(c.Capacity), short(tx.Hash()))
 	fmt.Println("once it confirms you can pay off chain with `dnas channel pay`")
+}
+
+// checkChannelBacked reports whether the channel address really holds what the
+// settlements promise, and whether there is still time to bank one.
+func checkChannelBacked(c *channelFile, acc core.Account, height uint64) error {
+	if acc.Nonce != channelNonce {
+		return errors.New("the channel address has already been spent from, so no settlement of this channel can confirm")
+	}
+	if acc.Balance < c.Capacity {
+		return fmt.Errorf("the channel address holds %s, not the %s capacity the settlement divides — "+
+			"it is not (fully) funded, or the funding has not confirmed yet",
+			core.FormatAmount(acc.Balance), core.FormatAmount(c.Capacity))
+	}
+	// From Expiry the funder's refund is valid and races any close.
+	if height+1 >= c.Expiry {
+		return fmt.Errorf("the chain is at height %d and the funder's refund becomes valid at %d: "+
+			"it is too late to rely on this channel", height, c.Expiry)
+	}
+	return nil
+}
+
+// checkChannelFresh reports whether a channel address is in the only state a
+// new channel can safely be funded in: never spent from, and empty.
+func checkChannelFresh(acc core.Account) error {
+	if acc.Nonce != channelNonce {
+		return fmt.Errorf("the channel address has already spent nonce %d (an earlier channel "+
+			"between these two keys was closed), so this channel's refund and settlements, all "+
+			"signed for nonce %d, can never confirm. Open the channel with a fresh key on one side",
+			acc.Nonce-1, channelNonce)
+	}
+	if acc.Balance != 0 {
+		return fmt.Errorf("the channel address already holds %s; a settlement or refund from "+
+			"an earlier channel between these two keys could spend what you add",
+			core.FormatAmount(acc.Balance))
+	}
+	return nil
 }
 
 func channelPay(args []string) {
@@ -353,6 +404,8 @@ func channelAccept(args []string) {
 	fs := flag.NewFlagSet("channel accept", flag.ExitOnError)
 	in := fs.String("in", "channel.json", "the channel")
 	settlementIn := fs.String("settlement", "settlement.json", "the settlement the funder sent")
+	apiAddr := fs.String("api", "", "node HTTP API address: also prove the channel is funded and not near expiry "+
+		"(without it the settlement is checked offline only, and a settlement from an unfunded channel is worth nothing)")
 	_ = fs.Parse(args)
 
 	c, err := readChannel(*in)
@@ -362,6 +415,25 @@ func channelAccept(args []string) {
 	tx, err := readSpend(*settlementIn)
 	if err != nil {
 		log.Fatalf("read %s: %v", *settlementIn, err)
+	}
+	// A settlement is a claim on coin in the channel address. Whether the coin
+	// is there is a fact about the chain, so it can only be checked online.
+	if *apiAddr != "" {
+		base := ensureHTTP(*apiAddr)
+		chAcc, err := provenAccount(base, c.Address)
+		if err != nil {
+			log.Fatalf("could not prove the channel account's state: %v", err)
+		}
+		height, err := tipHeight(base)
+		if err != nil {
+			log.Fatalf("could not read the chain height: %v", err)
+		}
+		if err := checkChannelBacked(c, chAcc, height); err != nil {
+			log.Fatalf("refusing this settlement: %v", err)
+		}
+	} else {
+		fmt.Println("note: checked offline only. Pass -api URL to also prove the channel is funded;")
+		fmt.Println("      until you have, do not hand anything over for this payment.")
 	}
 	paid := uint64(0)
 	for _, o := range tx.Outputs {

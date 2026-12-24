@@ -3683,6 +3683,18 @@ client. `dnas version` prints the stamped build version.
   256-bit target (nBits) retargeted by an LWMA with **no hard difficulty cap**, so
   on a real network difficulty tracks hashpower without bound; only a devnet /
   regtest (`NoRetarget`) holds it at the easy genesis floor for instant blocks.
+- The retarget can be pushed toward EASIER by backdated timestamps. It clamps
+  each per-block solve time to `[1, 6·TargetBlockTime]`, so a block stamped in
+  the past (median-time-past allows roughly five blocks back) counts as one
+  second rather than as a negative interval, while the next honestly-stamped
+  block counts the whole jump back to real time. The two do not cancel: every
+  backdated block leaves phantom solve time in the window, and a minority of
+  miners stamping `MTP+1` makes blocks look slower than they are and lowers
+  difficulty for everyone — faster emission, less work per unit time, and no
+  miner is worse off for it, so nothing discourages it. The standard fix
+  (measure each solve time from the running maximum timestamp in the window,
+  as later LWMA revisions do) changes `expectedBits` and therefore needs a
+  height-activated upgrade; it is not scheduled.
 - Snapshot fast-sync bootstraps trustlessly (state verified against the header
   state root, anchored by a checkpoint) and, with `-db`, writes the result to a
   store a node opens directly (§14). It still cannot persist the filter-header

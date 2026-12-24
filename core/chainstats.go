@@ -22,6 +22,12 @@ import (
 // the chain as it is now rather than its whole history.
 const DefaultStatsWindow = 144
 
+// MaxStatsWindow is the largest window Stats will summarize (one retarget
+// period's worth of blocks, fourteen times the default). Every block in the
+// window is loaded — cold bodies are read back from disk — under the chain's
+// read lock, so the window is a cost the caller chooses and it needs a ceiling.
+const MaxStatsWindow = 2016
+
 // ChainStats summarizes recent chain activity over a window of blocks.
 type ChainStats struct {
 	Window     int    `json:"window"`      // blocks actually covered
@@ -84,6 +90,9 @@ type MinerBlocks struct {
 func (bc *Blockchain) Stats(window int) ChainStats {
 	if window <= 0 {
 		window = DefaultStatsWindow
+	}
+	if window > MaxStatsWindow {
+		window = MaxStatsWindow
 	}
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
@@ -257,7 +266,9 @@ func (bc *Blockchain) Series(from uint64, limit int) []ChainPoint {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 
-	if int(from) >= len(bc.blocks) {
+	// Compared as uint64: converting a huge `from` to int first wraps negative,
+	// passes the bound and then indexes out of range.
+	if from >= uint64(len(bc.blocks)) {
 		return []ChainPoint{}
 	}
 	end := int(from) + limit

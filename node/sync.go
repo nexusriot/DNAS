@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/nexusriot/DNAS/core"
@@ -96,28 +97,75 @@ func (n *Node) requestOutstanding(p *peer) bool {
 }
 
 // matchRequest reports whether blocks answer the request outstanding with p
-// — the batch starts where the request started and stays inside it — and if
-// so clears it. Anything else is unsolicited: it neither frees the slot (which
-// would hide a peer that is stalling the range actually asked for) nor counts
-// as progress.
-func (n *Node) matchRequest(p *peer, blocks []core.Block) bool {
+// — the batch starts where the request started, stays inside it and names one
+// height after another — and if so clears it, returning how long the answer
+// took. Anything else is unsolicited: it neither frees the slot (which would
+// hide a peer that is stalling the range actually asked for) nor counts as
+// progress.
+//
+// Every index is checked, not just the first and last: a batch of thousands of
+// junk blocks between two plausible ends used to match, and was then credited
+// to the peer's download rate block for block.
+//
+// Matching credits nothing. The peer's rate is fed by creditDelivery, with the
+// blocks that turned out to be usable — a rate measured before anything was
+// validated is one the peer chooses for itself.
+func (n *Node) matchRequest(p *peer, blocks []core.Block) (time.Duration, bool) {
 	if len(blocks) == 0 {
-		return false
+		return 0, false
 	}
 	n.syncMu.Lock()
 	defer n.syncMu.Unlock()
 	req, ok := n.inflight[p]
 	if !ok {
-		return false
+		return 0, false
 	}
-	first, last := blocks[0].Index, blocks[len(blocks)-1].Index
-	if first != req.from || last > req.to || last < first {
-		return false
+	if blocks[0].Index != req.from || uint64(len(blocks)) > req.to-req.from+1 {
+		return 0, false
+	}
+	for i := range blocks {
+		if blocks[i].Index != req.from+uint64(i) {
+			return 0, false
+		}
 	}
 	delete(n.inflight, p)
 	delete(n.lacking, p)
-	n.noteDeliveryLocked(p, len(blocks), time.Since(req.sent))
-	return true
+	return time.Since(req.sent), true
+}
+
+// creditDelivery feeds p's download rate with the blocks of an answer that
+// were of use: connected, buffered for their parent, or already held.
+func (n *Node) creditDelivery(p *peer, useful int, took time.Duration) {
+	if useful <= 0 {
+		return
+	}
+	n.syncMu.Lock()
+	n.noteDeliveryLocked(p, useful, took)
+	n.syncMu.Unlock()
+}
+
+// uselessRate is the download rate recorded for a peer whose answer held
+// nothing usable: measured, and slower than any peer that delivers. It must not
+// be zero, which means "not measured yet" and is ranked as well as the best.
+const uselessRate = 0.01
+
+// noteUselessDelivery records that p answered the request for blocks from
+// `from` with a batch none of which connected or could be buffered. Whatever
+// the reason — a peer on another branch, a tip that moved under the request,
+// or a peer answering with junk — it is not the peer to ask for that range
+// again right now, and its answer must not improve its standing.
+//
+// Without this such an answer cost nothing: the peer kept its place at the
+// head of the ranking, was handed the range blocking the tip on every tick,
+// and one peer could hold catch-up still indefinitely.
+func (n *Node) noteUselessDelivery(p *peer, from uint64) {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	n.lacking[p] = lackMark{from: from, at: time.Now()}
+	s := n.scoreLocked(p)
+	if s.rate /= 2; s.rate < uselessRate {
+		s.rate = uselessRate
+	}
 }
 
 // clearRequest forgets any outstanding request to p (it answered, or it is gone).
@@ -339,7 +387,7 @@ func (n *Node) bufferOrphan(b core.Block, from *peer) bool {
 	if !ok || want != b.Hash {
 		return false
 	}
-	if b.SelfValid() != nil {
+	if blockSelfCheck(b) != nil {
 		return false
 	}
 	src := ""
@@ -347,6 +395,33 @@ func (n *Node) bufferOrphan(b core.Block, from *peer) bool {
 		src = from.id
 	}
 	return n.orphans.addFrom(b, src)
+}
+
+// blockSelfCheck is core's SelfValid plus one rule SelfValid does not have: no
+// transaction appears twice.
+//
+// The merkle tree pairs an odd node with itself, so the lists [a b c] and
+// [a b c c] have the same root — and therefore the same header and the same
+// block hash. A body padded that way passed every self-check under the real
+// block's hash while being unconnectable, and everything this node keys by
+// that hash then worked against the real block: the seen-set dropped the
+// genuine copy as a duplicate, and the orphan pool held the padded one in the
+// slot the scheduler believed was filled. No valid block repeats a transaction
+// (the second would reuse a nonce), so refusing one here costs nothing, and
+// with it a body that passes is the only body that hash can have.
+func blockSelfCheck(b core.Block) error {
+	if err := b.SelfValid(); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(b.Transactions))
+	for _, tx := range b.Transactions {
+		h := tx.Hash()
+		if _, dup := seen[h]; dup {
+			return fmt.Errorf("transaction %s appears twice (a merkle-mutated body)", short(h))
+		}
+		seen[h] = struct{}{}
+	}
+	return nil
 }
 
 // connectOrphans applies every buffered block that now descends from the tip,

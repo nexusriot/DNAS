@@ -139,8 +139,15 @@ func newWebhookSender(urls []string, quit <-chan struct{}, network func() string
 		return nil
 	}
 	s := &webhookSender{
-		urls:      clean,
-		client:    &http.Client{Timeout: webhookTimeout},
+		urls: clean,
+		client: &http.Client{
+			Timeout: webhookTimeout,
+			// A redirect is not followed. Go re-sends a POST's body and headers
+			// on a 307/308, so following one would hand the signed delivery to
+			// wherever the receiver (or anyone on the path) points — this
+			// node's own loopback API included. A 3xx counts as a failure.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		quit:      quit,
 		network:   network,
 		height:    height,
@@ -259,7 +266,7 @@ func (s *webhookSender) deliver(url string, data []byte) {
 				s.mu.Unlock()
 				return
 			}
-			if code >= 400 && code < 500 {
+			if code >= 300 && code < 500 {
 				Warnf("webhook rejected the delivery", "url", url, "status", code)
 				s.mu.Lock()
 				s.failed++

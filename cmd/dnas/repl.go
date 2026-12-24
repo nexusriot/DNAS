@@ -200,9 +200,13 @@ func replSend(n *node.Node, out io.Writer, args []string) {
 		fmt.Fprintln(out, "usage: send <to> <amount> [fee=A] [expiry=N|+N] [lock=N|+N] [memo=TEXT]")
 		return
 	}
-	if err := wallet.ValidateAddress(pos[0]); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(pos[0]); err != nil {
 		fmt.Fprintln(out, "invalid recipient:", err)
 		return
+	} else {
+		pos[0] = canonical
 	}
 	amount, err := core.ParseAmount(pos[1])
 	if err != nil {

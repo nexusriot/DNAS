@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 )
 
 // An authenticated sparse Merkle trie, content-addressed and path-compressed.
@@ -130,7 +131,10 @@ func writeLenPrefixed(b *bytes.Buffer, s string) {
 
 func readLenPrefixed(b *bytes.Reader) (string, error) {
 	var l [4]byte
-	if _, err := b.Read(l[:]); err != nil {
+	// io.ReadFull, not Read: a bytes.Reader hands back however much is left
+	// without complaint, so a record cut short decoded as a node with a
+	// shortened field instead of failing.
+	if _, err := io.ReadFull(b, l[:]); err != nil {
 		return "", err
 	}
 	n := binary.BigEndian.Uint32(l[:])
@@ -138,7 +142,7 @@ func readLenPrefixed(b *bytes.Reader) (string, error) {
 		return "", fmt.Errorf("trie node field too long (%d bytes)", n)
 	}
 	buf := make([]byte, n)
-	if _, err := b.Read(buf); err != nil && n > 0 {
+	if _, err := io.ReadFull(b, buf); err != nil {
 		return "", err
 	}
 	return string(buf), nil
@@ -153,12 +157,15 @@ func decodeNode(data []byte) (*node, error) {
 	switch data[0] {
 	case trieLeafTag:
 		n := &node{leaf: true}
-		if _, err := r.Read(n.key[:]); err != nil {
+		if _, err := io.ReadFull(r, n.key[:]); err != nil {
 			return nil, fmt.Errorf("trie leaf key: %w", err)
 		}
 		v, err := readLenPrefixed(r)
 		if err != nil {
 			return nil, fmt.Errorf("trie leaf value: %w", err)
+		}
+		if r.Len() != 0 {
+			return nil, errors.New("trailing bytes after a trie leaf")
 		}
 		n.value = v
 		return n, nil
@@ -171,6 +178,9 @@ func decodeNode(data []byte) (*node, error) {
 		rt, err := readLenPrefixed(r)
 		if err != nil {
 			return nil, fmt.Errorf("trie inner right: %w", err)
+		}
+		if r.Len() != 0 {
+			return nil, errors.New("trailing bytes after a trie inner node")
 		}
 		n.left, n.right = l, rt
 		return n, nil

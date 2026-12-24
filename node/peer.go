@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -213,7 +214,37 @@ type peerStats struct {
 	minRTT   time.Duration
 }
 
+// knownMsgTypes are the message types this build speaks. Traffic is counted
+// per type only for these.
+var knownMsgTypes = map[MsgType]bool{
+	MsgIdentity: true, MsgHello: true, MsgGetPeers: true, MsgPeers: true,
+	MsgTx: true, MsgTxInv: true, MsgGetTx: true, MsgTxs: true,
+	MsgGetMempool: true, MsgMempool: true,
+	MsgInv: true, MsgGetData: true, MsgBlock: true,
+	MsgCmpctBlock: true, MsgGetBlockTxn: true, MsgBlockTxn: true,
+	MsgGetHeaders: true, MsgHeaders: true, MsgGetBlocks: true, MsgBlocks: true,
+	MsgGetCFilters: true, MsgCFilters: true, MsgGetCFHeaders: true, MsgCFHeaders: true,
+	MsgPing: true, MsgPong: true, MsgVersion: true, MsgNotFound: true,
+	MsgReject: true, MsgSendHeaders: true, MsgFeeFilter: true,
+}
+
+// msgTypeUnknown is the one counter every unrecognized type shares.
+const msgTypeUnknown MsgType = "unknown"
+
+// countedType is the key a message is counted under. The type is a string the
+// PEER chose; keyed on it directly, each new name was a map entry kept for the
+// life of the process (the per-peer counts are folded into the node's totals
+// on disconnect), so a peer could grow this node's memory one made-up type
+// name at a time.
+func countedType(t MsgType) MsgType {
+	if knownMsgTypes[t] {
+		return t
+	}
+	return msgTypeUnknown
+}
+
 func (s *peerStats) noteIn(t MsgType) {
+	t = countedType(t)
 	s.mu.Lock()
 	if s.msgsIn == nil {
 		s.msgsIn = map[MsgType]uint64{}
@@ -517,24 +548,43 @@ func ipScope(ip net.IP) addrScope {
 // address. Otherwise a remote peer could make a public node dial services on
 // its own loopback or private network (and a node behind NAT that advertises
 // its loopback listen address got dialed by every peer that heard it).
-// Unspecified, multicast and port-0 addresses are never taken. Host names
-// are taken as they are: what they resolve to is checked when dialed.
+// Unspecified, multicast and port-0 addresses are never taken, nor is anything
+// longer than an address can be.
+//
+// A host NAME cannot be held to that rule without resolving it, and nothing
+// resolved it: the comment here used to say the result was "checked when
+// dialed", and no such check existed, so "localhost:6379" — or a name the peer
+// controls that resolves to a metadata address or the LAN — went straight
+// through the guard the IP rule is there to provide. So a peer on the public
+// internet may only name IP literals. A peer on a private or loopback network
+// may still gossip names (that is how a compose-file testnet finds itself, and
+// such a peer is already allowed to name private addresses), except the one
+// name that always means loopback. Names the OPERATOR supplies — -peers,
+// seeds, DNS seeds — do not come through here.
 func acceptablePeerAddr(addr, fromIP string) bool {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || host == "" || port == "" || port == "0" {
+	if len(addr) > maxPeerAddrLen {
 		return false
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return true // a DNS name
-	}
-	s := ipScope(ip)
-	if s == scopeNone {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || port == "" || port == "0" {
 		return false
 	}
 	from := ipScope(net.ParseIP(fromIP))
 	if from == scopeNone {
 		from = scopePublic // unknown source: hold it to the strictest rule
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		// A DNS name.
+		name := strings.TrimSuffix(strings.ToLower(host), ".")
+		if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+			return from == scopeLoopback
+		}
+		return from < scopePublic
+	}
+	s := ipScope(ip)
+	if s == scopeNone {
+		return false
 	}
 	return s >= from
 }

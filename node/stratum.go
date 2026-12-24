@@ -87,7 +87,10 @@ var (
 	// more than this is mis-tuned or hostile; every submit costs a hash and a
 	// ledger write. A session whose submits keep being refused past
 	// stratumSubmitStrikes is disconnected — that is no longer a burst.
-	stratumSubmitRate    = 5.0
+	stratumSubmitRate = 5.0
+	// stratumWriteTimeout is how long one write to a session may block before
+	// the session is closed as not reading.
+	stratumWriteTimeout  = 10 * time.Second
 	stratumSubmitBurst   = 20.0
 	stratumSubmitStrikes = 50
 )
@@ -231,6 +234,8 @@ func (s *StratumServer) accept() {
 				return
 			default:
 			}
+			// A persistent failure (out of file descriptors, say) must not spin.
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		if !s.admit(conn) {
@@ -245,9 +250,18 @@ func (s *StratumServer) accept() {
 			submits:    newRateLimiter(stratumSubmitRate, stratumSubmitBurst),
 		}
 		s.mu.Lock()
+		select {
+		case <-s.quit:
+			// Stop has already closed every session it could see; one accepted
+			// in that instant would be left open and Stop would wait on it.
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		default:
+		}
 		s.conns[c] = true
-		s.mu.Unlock()
 		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
 			c.serve()
@@ -345,11 +359,20 @@ func (s *StratumServer) pushJobs(clean bool) {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
+	// Each session is written on its own goroutine: one that has stopped
+	// reading holds only its own push until the write deadline, not the pushes
+	// to every miner behind it in the loop.
+	var wg sync.WaitGroup
 	for _, c := range conns {
 		if c.authorized() {
-			c.sendJob(clean)
+			wg.Add(1)
+			go func(c *stratumConn) {
+				defer wg.Done()
+				c.sendJob(clean)
+			}(c)
 		}
 	}
+	wg.Wait()
 }
 
 // admit reports whether a new connection fits under the node-wide and per-IP
@@ -397,8 +420,13 @@ func (c *stratumConn) authorized() bool {
 func (c *stratumConn) write(v any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_ = c.enc.Encode(v)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(stratumWriteTimeout))
+	if err := c.enc.Encode(v); err != nil {
+		// A session that does not take what it is sent is closed, not waited on
+		// again: its read loop sees the close and drops it. Left open, every
+		// later push would block on it for the full deadline.
+		_ = c.conn.Close()
+	}
 }
 
 func (c *stratumConn) reply(id *json.RawMessage, result any) {
@@ -471,7 +499,11 @@ func (c *stratumConn) handle(req stratumRequest) bool {
 		}
 		user, _ := stratumString(req.Params, 0)
 		addr, worker := splitWorker(user)
-		if err := wallet.ValidateAddress(addr); err != nil {
+		err := wallet.ValidateAddress(addr)
+		if err == nil && !validWorkerName(worker) {
+			err = fmt.Errorf("worker name must be 1..%d characters of A-Z a-z 0-9 . _ -", maxWorkerNameLen)
+		}
+		if err != nil {
 			c.fail(req.ID, 24, "unauthorized: "+err.Error())
 			if c.authFails++; c.authFails >= stratumMaxAuthAttempts {
 				Warnf("stratum session dropped", "ip", remoteIP(c.conn), "reason", "too many failed authorizations")
@@ -496,7 +528,13 @@ func (c *stratumConn) handle(req stratumRequest) bool {
 		return true
 
 	default:
-		c.fail(req.ID, 20, "unknown method "+req.Method)
+		// The name is echoed truncated: a request line may be 64 KiB, and an
+		// echo that size is a way to fill one's own send buffer on demand.
+		method := req.Method
+		if len(method) > 64 {
+			method = method[:64]
+		}
+		c.fail(req.ID, 20, "unknown method "+strconv.Quote(method))
 		return true
 	}
 }
@@ -592,6 +630,17 @@ func (c *stratumConn) sendJob(clean bool) {
 		return
 	}
 	b := withExtranonce(base, c.extranonce)
+	// The filter commitment is keyed on the merkle root, which the extranonce
+	// just changed, so the template's value is wrong for this job: recompute it.
+	// (A job built on a tip that has since moved is not worth sending at all.)
+	if b.PrevHash != c.srv.node.chain.Tip().Hash {
+		return
+	}
+	b.FilterRoot, b.HistoryRoot, err = c.srv.node.chain.NextCommitments(b)
+	if err != nil {
+		Debugf("stratum job unavailable", "err", err)
+		return
+	}
 	job := &stratumJob{
 		id:        strconv.FormatUint(b.Index, 10) + "-" + b.MerkleRoot[:8] + "-" + randomExtranonce(),
 		block:     b,
@@ -618,13 +667,19 @@ func (c *stratumConn) sendJob(clean bool) {
 //
 // The memo changes the coinbase's txid and therefore the merkle root; it does not
 // touch any balance, so the state root the template already committed to stays
-// correct and does not need recomputing.
+// correct and does not need recomputing. The FILTER root does: from the
+// filtercommit upgrade it is keyed on the merkle root, so every caller of
+// withExtranonce recomputes the header commitments afterwards.
 func (n *Node) stratumTemplate(extranonce string) (core.Block, error) {
 	b, err := n.BuildTemplate(n.wallet.Address())
 	if err != nil {
 		return core.Block{}, err
 	}
-	return withExtranonce(b, extranonce), nil
+	b = withExtranonce(b, extranonce)
+	if b.FilterRoot, b.HistoryRoot, err = n.chain.NextCommitments(b); err != nil {
+		return core.Block{}, err
+	}
+	return b, nil
 }
 
 // withExtranonce derives one session's job from the shared template. The
@@ -666,6 +721,26 @@ func stratumString(params []json.RawMessage, i int) (string, bool) {
 		return "", false
 	}
 	return s, true
+}
+
+// maxWorkerNameLen bounds a worker name. It is stored with every share in the
+// PPLNS window and written to the log, so it is neither unbounded nor free-form.
+const maxWorkerNameLen = 64
+
+// validWorkerName reports whether a worker name is short and made only of
+// characters that cannot forge a log line or bloat the share ledger.
+func validWorkerName(w string) bool {
+	if w == "" || len(w) > maxWorkerNameLen {
+		return false
+	}
+	for _, r := range w {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // splitWorker separates "address.worker" into its parts. A bare address is a

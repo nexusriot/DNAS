@@ -134,7 +134,18 @@ func (w *shareWindow) restore(shares []PoolShare) {
 func (w *shareWindow) payouts(reward uint64) (float64, []PoolPayout) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.shares) == 0 || w.total <= 0 {
+	if len(w.shares) == 0 {
+		return 0, nil
+	}
+	// The total is summed here, from the same shares and in the same order as
+	// the per-address weights below. The running total is kept by adding and
+	// subtracting floats as shares enter and leave, and with weights that can
+	// differ by 2^22 it drifts — far enough for the parts to exceed the reward.
+	var total float64
+	for _, s := range w.shares {
+		total += s.Weight
+	}
+	if total <= 0 {
 		return 0, nil
 	}
 	type acc struct {
@@ -154,11 +165,15 @@ func (w *shareWindow) payouts(reward uint64) (float64, []PoolPayout) {
 	out := make([]PoolPayout, 0, len(by))
 	var assigned uint64
 	for addr, a := range by {
-		amt := uint64(float64(reward) * a.f / w.total)
+		amt := uint64(float64(reward) * a.f / total)
+		// Float rounding must never hand out more than there is.
+		if amt > reward-assigned {
+			amt = reward - assigned
+		}
 		assigned += amt
 		out = append(out, PoolPayout{
 			Address: addr, Shares: a.n, Weight: a.f,
-			Percent: 100 * a.f / w.total, Amount: amt,
+			Percent: 100 * a.f / total, Amount: amt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -173,7 +188,7 @@ func (w *shareWindow) payouts(reward uint64) (float64, []PoolPayout) {
 	for i := range out {
 		out[i].AmountFmt = core.FormatAmount(out[i].Amount)
 	}
-	return w.total, out
+	return total, out
 }
 
 // Pool reports what the pool owes on the next block it finds.

@@ -50,21 +50,28 @@ type AddrState struct {
 
 func newSPVWallet() *SPVWallet { return &SPVWallet{Balances: map[string]*AddrState{}} }
 
-// loadSPVWallet reads wallet state from path, returning a fresh empty wallet if
-// the file is missing or unreadable.
-func loadSPVWallet(path string) *SPVWallet {
+// loadSPVWallet reads wallet state from path. A file that does not exist yet is
+// a fresh empty wallet. A file that exists and cannot be read or parsed is an
+// ERROR: treating it as empty meant the next command saved an empty wallet over
+// it, silently discarding the watched addresses, labels, notes and the pending
+// nonce counters of a file that might have been one stray byte from fine.
+func loadSPVWallet(path string) (*SPVWallet, error) {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return newSPVWallet(), nil
+	}
 	if err != nil {
-		return newSPVWallet()
+		return nil, err
 	}
 	sw := newSPVWallet()
 	if err := json.Unmarshal(data, sw); err != nil {
-		return newSPVWallet()
+		return nil, fmt.Errorf("%s is not a readable wallet state file (%w); "+
+			"move it aside to start a new one", path, err)
 	}
 	if sw.Balances == nil {
 		sw.Balances = map[string]*AddrState{}
 	}
-	return sw
+	return sw, nil
 }
 
 func (sw *SPVWallet) save(path string) error {
@@ -72,11 +79,10 @@ func (sw *SPVWallet) save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// Atomic, flushed, and private: a torn write here loses the watch list and
+	// the nonce counters, two runs sharing one fixed temp name could tear each
+	// other's, and the file says which addresses are whose.
+	return wallet.WriteFileAtomic(path, data, 0o600)
 }
 
 func (sw *SPVWallet) has(addr string) bool {
@@ -170,7 +176,10 @@ func (sw *SPVWallet) syncFrom(headers []core.Header, filterBase uint64, filters 
 
 	// Reorg detection: if the block we last scanned no longer carries the hash we
 	// recorded, history below us changed — rescan from scratch.
-	if sw.Scanned > 0 && sw.Scanned < uint64(len(headers)) && headers[sw.Scanned].Hash != sw.ScannedHash {
+	// A chain SHORTER than what was scanned is the same event (a heavier branch
+	// need not be a longer one): the scanned block is gone, and what was folded
+	// from it must go too.
+	if sw.Scanned > 0 && (sw.Scanned >= uint64(len(headers)) || headers[sw.Scanned].Hash != sw.ScannedHash) {
 		sw.resetScan()
 	}
 	// A rescan needs filters this call may not have fetched; the caller retries
@@ -184,20 +193,23 @@ func (sw *SPVWallet) syncFrom(headers []core.Header, filterBase uint64, filters 
 		if idx >= uint64(len(filters)) {
 			break
 		}
-		if !filters[idx].MatchAny(sw.Addresses) {
-			continue // the filter proves no watched address is in this block
-		}
-		b, err := fetch(h)
-		if err != nil {
-			return fmt.Errorf("fetch block %d: %w", h, err)
-		}
-		if b.Hash != headers[h].Hash || core.MerkleRoot(b.Transactions) != headers[h].MerkleRoot {
-			return fmt.Errorf("block %d body failed authentication against its header", h)
-		}
-		sw.foldBlock(b)
+		// The cursor moves with every height dealt with, matching or not. It used
+		// to move only at the very end, so a fetch that failed part-way left the
+		// earlier blocks folded into the balances with the cursor still behind
+		// them — and callers that save after a failed sync then had the next run
+		// fold the same blocks a second time.
+		if filters[idx].MatchAny(sw.Addresses) {
+			b, err := fetch(h)
+			if err != nil {
+				return fmt.Errorf("fetch block %d: %w", h, err)
+			}
+			if err := authenticateBlock(b, headers[h]); err != nil {
+				return fmt.Errorf("block %d body failed authentication against its header: %w", h, err)
+			}
+			sw.foldBlock(b)
+		} // otherwise the filter proves no watched address is in this block
+		sw.Scanned, sw.ScannedHash = h, headers[h].Hash
 	}
-	sw.Scanned = tip
-	sw.ScannedHash = headers[tip].Hash
 	sw.TipHeight = tip
 	return nil
 }
@@ -381,16 +393,25 @@ func runSPVWallet(base string, args []string) {
 		spvCachePath = *file + ".headers"
 	}
 
-	sw := loadSPVWallet(*file)
+	sw, err := loadSPVWallet(*file)
+	if err != nil {
+		fmt.Println("wallet state:", err)
+		exitCode(1)
+		return
+	}
 	switch cmd {
 	case "add":
 		if len(rest) < 2 {
 			fmt.Println("usage: dnas spv -api URL wallet add <address>")
 			return
 		}
-		if err := wallet.ValidateAddress(rest[1]); err != nil {
+		// Normalized, not just validated: the hex spelling is case-insensitive to
+		// the checksum but not to the ledger, so only the canonical form may be used.
+		if canonical, err := wallet.NormalizeAddress(rest[1]); err != nil {
 			fmt.Println("invalid address:", err)
 			return
+		} else {
+			rest[1] = canonical
 		}
 		if !sw.addAddress(rest[1]) {
 			fmt.Println("already watching", rest[1])
@@ -599,6 +620,46 @@ func (sw *SPVWallet) nextNonce(addr string, provenNonce uint64) uint64 {
 	return provenNonce
 }
 
+// reconciledNonce is nextNonce with the one correction nextNonce cannot make by
+// itself: lowering a local counter that has run ahead of reality.
+//
+// The local counter exists so a second send does not reuse the nonce of a first
+// that is still pending. But a pending transaction can simply disappear — it
+// expired, was evicted, or the node restarted without it — and then the counter
+// is ahead of the chain with nothing in between. The mempool refuses a nonce
+// that leaves a gap, so every later send failed until the state file was edited
+// by hand. So when the counter is ahead, the node is asked what it actually has
+// queued for the address, and the answer replaces the counter if it is lower.
+//
+// That answer is the node's word, not a proof, and it is only ever used to move
+// the nonce DOWN toward the proven one, never below it. The worst a lying node
+// achieves is a transaction that conflicts with one of the sender's own pending
+// ones — the same thing it could cause by not relaying them.
+func (sw *SPVWallet) reconciledNonce(base, addr string, provenNonce uint64) uint64 {
+	local := sw.nextNonce(addr, provenNonce)
+	if local <= provenNonce {
+		return provenNonce
+	}
+	var view core.PendingView
+	if err := getJSON(base+"/pending/"+addr, &view); err != nil {
+		return local // cannot tell: keep the cautious answer
+	}
+	return lowerNonce(local, provenNonce, view.NextNonce)
+}
+
+// lowerNonce picks the nonce to sign with when the local counter is ahead of the
+// proven one and the node reports `queued` as the next free nonce of the
+// address's pending run. Pure, so it is unit-tested directly.
+func lowerNonce(local, proven, queued uint64) uint64 {
+	if queued < proven {
+		queued = proven
+	}
+	if queued < local {
+		return queued
+	}
+	return local
+}
+
 // buildSend builds and signs a transfer from w (coin when assetID is empty, else
 // a native-asset transfer). Pure (no network), so it is unit-tested directly.
 func buildSend(w *wallet.Wallet, to string, amount, fee, nonce uint64, assetID string, opts sendOptions) (core.Transaction, error) {
@@ -711,7 +772,12 @@ func (sw *SPVWallet) recordSent(addr string, nonce uint64) {
 	if sw.NextNonce == nil {
 		sw.NextNonce = map[string]uint64{}
 	}
-	sw.NextNonce[addr] = nonce + 1
+	// Never backwards: bumping or cancelling an EARLIER transaction re-uses its
+	// nonce, and lowering the counter to just past it would have the next send
+	// collide with the later ones still pending.
+	if nonce+1 > sw.NextNonce[addr] {
+		sw.NextNonce[addr] = nonce + 1
+	}
 }
 
 // resolveFee returns the fee to use: an explicit arg (decimal DNAS) or the node's
@@ -736,9 +802,13 @@ func (sw *SPVWallet) send(base, keyFile, assetID string, args []string, opts sen
 		fmt.Println("key error:", err)
 		return
 	}
-	if err := wallet.ValidateAddress(args[0]); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(args[0]); err != nil {
 		fmt.Println("invalid recipient:", err)
 		return
+	} else {
+		args[0] = canonical
 	}
 
 	// A coin amount is decimal DNAS; an asset amount is plain integer units.
@@ -763,7 +833,7 @@ func (sw *SPVWallet) send(base, keyFile, assetID string, args []string, opts sen
 		fmt.Println(err)
 		return
 	}
-	nonce := sw.nextNonce(w.Address(), acc.Nonce)
+	nonce := sw.reconciledNonce(base, w.Address(), acc.Nonce)
 	if opts, err = opts.resolveHeights(base); err != nil {
 		fmt.Println(err)
 		return
@@ -838,8 +908,12 @@ func parseOutputs(args []string) ([]core.Output, uint64, error) {
 		if !ok {
 			return nil, 0, fmt.Errorf("bad recipient %q (want address:amount)", arg)
 		}
-		if err := wallet.ValidateAddress(addr); err != nil {
+		// Normalized, not just validated: the hex spelling is case-insensitive to
+		// the checksum but not to the ledger, so only the canonical form may be used.
+		if canonical, err := wallet.NormalizeAddress(addr); err != nil {
 			return nil, 0, fmt.Errorf("bad recipient %q: %w", addr, err)
+		} else {
+			addr = canonical
 		}
 		amount, err := core.ParseAmount(amountStr)
 		if err != nil {
@@ -891,7 +965,7 @@ func (sw *SPVWallet) sendMany(base, keyFile string, args []string, opts sendOpti
 			core.FormatAmount(acc.Balance), core.FormatAmount(total+fee))
 		return
 	}
-	nonce := sw.nextNonce(w.Address(), acc.Nonce)
+	nonce := sw.reconciledNonce(base, w.Address(), acc.Nonce)
 	if opts, err = opts.resolveHeights(base); err != nil {
 		fmt.Println(err)
 		return
@@ -954,7 +1028,7 @@ func (sw *SPVWallet) issue(base, keyFile string, args []string, save func()) {
 		fmt.Println(err)
 		return
 	}
-	nonce := sw.nextNonce(w.Address(), acc.Nonce)
+	nonce := sw.reconciledNonce(base, w.Address(), acc.Nonce)
 	if fee > acc.Balance {
 		fmt.Printf("insufficient coin for fee: have %s, need %s\n", core.FormatAmount(acc.Balance), core.FormatAmount(fee))
 		return
@@ -1067,7 +1141,7 @@ func (sw *SPVWallet) assetOp(base, keyFile, op string, args []string, save func(
 		return
 	}
 
-	nonce := sw.nextNonce(w.Address(), acc.Nonce)
+	nonce := sw.reconciledNonce(base, w.Address(), acc.Nonce)
 	tx := core.Transaction{
 		From: w.Address(), AssetID: id, Fee: fee, Nonce: nonce,
 		AssetOp: &core.AssetOp{Op: op, Amount: amount, Ticker: ticker, IssueNonce: issueNonce},

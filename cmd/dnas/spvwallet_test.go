@@ -103,7 +103,10 @@ func TestSPVWalletSyncIncrementalAndReorg(t *testing.T) {
 	if err := sw.save(path); err != nil {
 		t.Fatal(err)
 	}
-	re := loadSPVWallet(path)
+	re, err := loadSPVWallet(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if re.Scanned != sw.Scanned || re.Balances[bob.Address()] == nil || re.Balances[bob.Address()].Received != 7*core.Coin {
 		t.Fatal("wallet state did not survive a save/load round-trip")
 	}

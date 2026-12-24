@@ -151,8 +151,12 @@ func nameSubmit(op string, args []string) {
 		log.Fatal("transfer needs -to ADDR")
 	}
 	if *target != "" {
-		if err := wallet.ValidateAddress(*target); err != nil {
+		// Normalized, not just validated: the hex spelling is case-insensitive to
+		// the checksum but not to the ledger, so only the canonical form may be used.
+		if canonical, err := wallet.NormalizeAddress(*target); err != nil {
 			log.Fatalf("bad -to address: %v", err)
+		} else {
+			*target = canonical
 		}
 	}
 

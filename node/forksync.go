@@ -86,7 +86,7 @@ func (n *Node) holdFork(p *peer, fork uint64, suffix, batch []core.Block) bool {
 		return false
 	}
 	for i := range batch {
-		if batch[i].SelfValid() != nil {
+		if blockSelfCheck(batch[i]) != nil {
 			return false
 		}
 	}
@@ -114,8 +114,10 @@ func (n *Node) dropFork(p *peer) {
 
 // tryFork attempts a reorg onto suffix, which builds on our block at height
 // fork. batch is the range that just arrived (the tail of suffix) and more
-// says the peer filled it, so its chain may continue past what we hold.
-func (n *Node) tryFork(p *peer, fork uint64, suffix, batch []core.Block, more bool) {
+// says the peer filled it, so its chain may continue past what we hold. It
+// reports whether the batch was of use — adopted, or held for the rest of the
+// suffix — which is what the peer's download rate is credited for.
+func (n *Node) tryFork(p *peer, fork uint64, suffix, batch []core.Block, more bool) bool {
 	adopted, disconnected, err := n.chain.ReorgFrom(fork, suffix)
 	switch {
 	case err != nil:
@@ -131,20 +133,20 @@ func (n *Node) tryFork(p *peer, fork uint64, suffix, batch []core.Block, more bo
 		} else {
 			Debugf("fork suffix rejected", "peer", short(p.id), "fork_height", fork, "err", err)
 		}
-		return
+		return false
 	case !adopted:
 		// It does not win on what we hold. If the peer has more of it, the rest
 		// may change that; if this was the end of its chain, ours is the better
 		// one and there is nothing further to ask.
 		if !more || !n.holdFork(p, fork, suffix, batch) {
 			n.dropFork(p)
-			return
+			return false
 		}
 		from := suffix[len(suffix)-1].Index + 1
 		to := from + uint64(maxBlocksBatch) - 1
 		p.send(Message{Type: MsgGetBlocks, From: from, To: to})
 		n.trackRequest(p, from, to)
-		return
+		return true
 	}
 	n.dropFork(p)
 	for i := range suffix {
@@ -166,4 +168,5 @@ func (n *Node) tryFork(p *peer, fork uint64, suffix, batch []core.Block, more bo
 	if more { // the fork may run past what has arrived
 		p.send(n.getHeadersMsg())
 	}
+	return true
 }

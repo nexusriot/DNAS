@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/nexusriot/DNAS/core"
 	"github.com/nexusriot/DNAS/wallet"
@@ -54,6 +55,9 @@ func findReplaceable(base, txHash string) (bumpTarget, error) {
 	}
 	switch res.Status {
 	case "pending":
+		if err := checkReplaceable(res.Tx, txHash); err != nil {
+			return bumpTarget{}, err
+		}
 		return bumpTarget{Tx: res.Tx, Status: res.Status}, nil
 	case "confirmed":
 		return bumpTarget{}, fmt.Errorf(
@@ -62,6 +66,25 @@ func findReplaceable(base, txHash string) (bumpTarget, error) {
 	default:
 		return bumpTarget{}, fmt.Errorf("this node has never seen %s", short(txHash))
 	}
+}
+
+// checkReplaceable is what stands between "the node says this is your pending
+// transaction" and this wallet signing a copy of it. A bump carries the old
+// transaction's recipient and amount into a NEW signature, so the old one has to
+// be proven to be what the user asked about and something this key already
+// authorized: it must hash to the txid that was named, and its signature must
+// verify. Without both, a node answering with a payment of the whole balance to
+// itself would have it signed and submitted for it.
+func checkReplaceable(tx core.Transaction, txHash string) error {
+	if got := tx.Hash(); !strings.EqualFold(got, strings.TrimSpace(txHash)) {
+		return fmt.Errorf("the node answered for %s with a different transaction (%s) — refusing to re-sign it",
+			short(txHash), short(got))
+	}
+	if err := tx.VerifySignature(); err != nil {
+		return fmt.Errorf("the node's copy of %s does not carry a valid signature (%v) — refusing to re-sign it",
+			short(txHash), err)
+	}
+	return nil
 }
 
 // buildBump re-signs a pending transfer with a higher fee, keeping its nonce so

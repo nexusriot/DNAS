@@ -206,6 +206,14 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		cursor = n
 	}
+	// A cursor ahead of the newest event belongs to another run of this node
+	// (ids restart at 1). Waiting for the ids to catch up would be silence with
+	// no way to tell it from "nothing happened", so say so and replay the ring.
+	newest, asked := s.hub.lastID(), cursor
+	stale := asked > newest
+	if stale {
+		cursor = 0
+	}
 	release, ok := s.acquireStream(clientKey(r))
 	if !ok {
 		w.Header().Set("Retry-After", "5")
@@ -220,6 +228,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, ": connected\n\n") // open the stream immediately
 	flusher.Flush()
 
+	if stale {
+		// The ids named are the ones the client's cursor claimed and this run
+		// never issued; the gap's own id puts the client back on this run's ids.
+		data, _ := json.Marshal(GapEvent{From: newest + 1, To: asked})
+		fmt.Fprintf(w, "id: %d\nevent: gap\ndata: %s\n\n", newest, data)
+		flusher.Flush()
+	}
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
 	ctx := r.Context()

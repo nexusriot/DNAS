@@ -235,7 +235,12 @@ func NormalizeAddress(addr string) (string, error) {
 	addr = strings.TrimSpace(addr)
 	canonicalErr := ValidateAddress(addr)
 	if canonicalErr == nil {
-		return addr, nil
+		// Lower-cased: the checksum is computed over the decoded bytes, so
+		// "dnasAB…" validates exactly like "dnasab…" — but the ledger is keyed
+		// by the string, and a key's address is always lower-case. Passed
+		// through unchanged, an address that had been upper-cased somewhere on
+		// its way here named an account no signature could ever spend from.
+		return AddressPrefix + strings.ToLower(addr[len(AddressPrefix):]), nil
 	}
 	if strings.HasPrefix(strings.ToLower(addr), Bech32HRP+"1") {
 		normalized, bechErr := FromBech32(addr)

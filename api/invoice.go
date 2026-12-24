@@ -66,16 +66,20 @@ type Invoice struct {
 }
 
 type invoiceBook struct {
-	mu       sync.Mutex
-	byID     map[string]*Invoice
-	nextSeq  uint64
-	scanned  uint64          // highest height already scanned for payments
+	mu      sync.Mutex
+	byID    map[string]*Invoice
+	nextSeq uint64
+	scanned uint64 // highest height already scanned for payments
+	// seen is the hash of each recently scanned block, by height. It is how a
+	// pass notices that the chain under the cursor was replaced, and how far
+	// back the replacement goes.
+	seen     map[uint64]string
 	usedTxs  map[string]bool // a transaction settles at most one invoice
 	settleMu sync.Mutex      // one settle pass at a time
 }
 
 func newInvoiceBook() *invoiceBook {
-	return &invoiceBook{byID: map[string]*Invoice{}, usedTxs: map[string]bool{}}
+	return &invoiceBook{byID: map[string]*Invoice{}, usedTxs: map[string]bool{}, seen: map[uint64]string{}}
 }
 
 func newInvoiceID() string {
@@ -128,6 +132,9 @@ func (s *Server) createInvoice(w http.ResponseWriter, r *http.Request) {
 	inv.Reference = inv.ID[:12]
 	if req.ExpiresIn > 0 {
 		inv.ExpiresHeight = height + req.ExpiresIn
+		if inv.ExpiresHeight < height { // overflow: a deadline that far off is none
+			inv.ExpiresHeight = 0
+		}
 	}
 	inv.URI = core.BuildPaymentURI(inv.Address, inv.Amount, inv.Memo, inv.Reference)
 
@@ -203,6 +210,7 @@ func (s *Server) settleInvoices() {
 	b.settleMu.Lock()
 	defer b.settleMu.Unlock()
 
+	s.unwindInvoices()
 	tip := s.node.Chain().Height()
 	b.mu.Lock()
 	from := b.scanned + 1
@@ -216,6 +224,9 @@ func (s *Server) settleInvoices() {
 	if !anyPending || from > tip {
 		if b.scanned < tip && !anyPending {
 			b.scanned = tip
+			if h, ok := s.node.Chain().HeaderAt(tip); ok {
+				b.rememberLocked(tip, h.Hash)
+			}
 		}
 		b.mu.Unlock()
 		return
@@ -230,6 +241,9 @@ func (s *Server) settleInvoices() {
 		for _, blk := range blocks {
 			s.settleBlock(blk)
 			from = blk.Index + 1
+			b.mu.Lock()
+			b.rememberLocked(blk.Index, blk.Hash)
+			b.mu.Unlock()
 		}
 	}
 	b.mu.Lock()
@@ -237,6 +251,84 @@ func (s *Server) settleInvoices() {
 		b.scanned = from - 1
 	}
 	b.mu.Unlock()
+}
+
+// invoiceSeenDepth is how many scanned block hashes the book remembers. A reorg
+// deeper than this still unwinds correctly; it just rescans from further back.
+const invoiceSeenDepth = 512
+
+// rememberLocked records the hash of a scanned block. b.mu must be held.
+func (b *invoiceBook) rememberLocked(height uint64, hash string) {
+	b.seen[height] = hash
+	if height >= invoiceSeenDepth {
+		delete(b.seen, height-invoiceSeenDepth)
+	}
+}
+
+// unwindInvoices notices that blocks already scanned are no longer on the chain
+// and takes back what was concluded from them. The scan only ever moved
+// forward, which was wrong twice over after a reorg: an invoice paid in a block
+// that was replaced stayed "paid" with a confirmation count that kept growing,
+// and a payment that arrived in a replacement block at or below the cursor was
+// never looked at. b.settleMu must be held.
+func (s *Server) unwindInvoices() {
+	b := s.invoices
+	chain := s.node.Chain()
+	onChain := func(height uint64, hash string) bool {
+		h, ok := chain.HeaderAt(height)
+		return ok && h.Hash == hash
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if hash, ok := b.seen[b.scanned]; !ok || onChain(b.scanned, hash) {
+		return
+	}
+	// Walk down to the highest scanned block both chains still share.
+	fork, found := b.scanned, false
+	for fork > 0 {
+		fork--
+		hash, ok := b.seen[fork]
+		if !ok {
+			break
+		}
+		if onChain(fork, hash) {
+			found = true
+			break
+		}
+	}
+	for h := range b.seen {
+		if h > fork || !found {
+			delete(b.seen, h)
+		}
+	}
+	for _, inv := range b.byID {
+		switch inv.Status {
+		case "paid":
+			if _, loc, ok := chain.FindTx(inv.PaidTx); ok {
+				inv.PaidHeight = loc.Height // the same payment, possibly re-mined elsewhere
+				continue
+			}
+			delete(b.usedTxs, inv.PaidTx)
+			inv.Status, inv.PaidTx, inv.PaidHeight, inv.PaidAmount = "pending", "", 0, 0
+		case "expired":
+			// Expiry was decided by a block that may be gone; the rescan decides again.
+			if !found || inv.ExpiresHeight >= fork {
+				inv.Status = "pending"
+			}
+		}
+	}
+	if !found {
+		// The fork is below everything remembered: rescan from the oldest
+		// invoice that can still be settled.
+		fork = b.scanned
+		for _, inv := range b.byID {
+			if inv.Status == "pending" && inv.FromHeight <= fork {
+				fork = inv.FromHeight - 1
+			}
+		}
+	}
+	b.scanned = fork
 }
 
 // settleBlock matches one block's payments against the pending invoices.

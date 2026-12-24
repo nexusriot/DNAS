@@ -102,20 +102,25 @@ func (s *Server) idempotent(h http.HandlerFunc) http.HandlerFunc {
 		c.mu.Lock()
 		c.evictLocked(now)
 		if e, ok := c.entries[ck]; ok {
+			// Copy the answer out while the lock is held: the request that owns
+			// this entry fills it in under the same lock, and reading the fields
+			// after unlocking races with that write (a retry could see done with
+			// the status still zero).
+			sameBody, done, status, header, respBody := e.bodyHash == sum, e.done, e.status, e.header, e.body
 			c.mu.Unlock()
 			switch {
-			case e.bodyHash != sum:
+			case !sameBody:
 				writeErr(w, http.StatusUnprocessableEntity,
 					"this Idempotency-Key was already used with a different request body")
-			case !e.done:
+			case !done:
 				writeErr(w, http.StatusConflict, "a request with this Idempotency-Key is still being processed")
 			default:
-				for k, v := range e.header {
+				for k, v := range header {
 					w.Header()[k] = v
 				}
 				w.Header().Set("Idempotent-Replayed", "true")
-				w.WriteHeader(e.status)
-				_, _ = w.Write(e.body)
+				w.WriteHeader(status)
+				_, _ = w.Write(respBody)
 			}
 			return
 		}

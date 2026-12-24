@@ -130,7 +130,11 @@ func addrGroup(addr string) string {
 
 // Add records an address we have heard about. Returns true if it was new.
 func (a *addrman) Add(addr, source string) bool {
-	if addr == "" {
+	// The length bound is enforced here as well as where gossip is accepted:
+	// this table is persisted and gossiped onward, so one megabyte-long
+	// "address" in it made every later answer to getpeers too large for the
+	// receiver to accept — it dropped the connection, each time.
+	if addr == "" || len(addr) > maxPeerAddrLen {
 		return false
 	}
 	a.mu.Lock()
@@ -172,10 +176,34 @@ func (a *addrman) AddSeen(addr, source string, seen time.Time, caps []string) bo
 	if seen.After(e.Seen) {
 		e.Seen = seen
 	}
-	if len(caps) > 0 {
-		e.Caps = append([]string(nil), caps...)
+	if caps = boundedCaps(caps); len(caps) > 0 {
+		e.Caps = caps
 	}
 	return added
+}
+
+// An address entry carries at most maxAddrCaps capabilities of at most
+// maxCapLen bytes each. Real capability names are a handful of short words;
+// the list is stored, persisted and gossiped onward, so it is bounded like the
+// address it belongs to.
+const (
+	maxAddrCaps = 8
+	maxCapLen   = 16
+)
+
+// boundedCaps returns a copy of caps without over-long names, cut to
+// maxAddrCaps entries.
+func boundedCaps(caps []string) []string {
+	var out []string
+	for _, c := range caps {
+		if c == "" || len(c) > maxCapLen {
+			continue
+		}
+		if out = append(out, c); len(out) == maxAddrCaps {
+			break
+		}
+	}
+	return out
 }
 
 // Good marks an address as having completed a handshake: it moves to the tried
@@ -413,8 +441,14 @@ func (a *addrman) Restore(entries []addrEntry) {
 	defer a.mu.Unlock()
 	for i := range entries {
 		e := entries[i]
-		if e.Addr == "" {
+		// The file is held to the same bounds as the wire: it is written from
+		// what peers said, by whatever build wrote it.
+		if e.Addr == "" || len(e.Addr) > maxPeerAddrLen {
 			continue
+		}
+		e.Caps = boundedCaps(e.Caps)
+		if len(a.entries) >= maxNewEntries+maxTriedEntries {
+			break
 		}
 		// Recompute the group rather than trusting the file: the grouping rule is
 		// code, and a stale file must not pin an old one.

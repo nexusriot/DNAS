@@ -71,6 +71,14 @@ func vaultSpendCmd(args []string) {
 	if *to == "" {
 		log.Fatal("-to is required (where to sweep the vault)")
 	}
+	// The sweep moves the vault's whole balance, so the destination gets the
+	// same check every other spending command makes: a mistyped address is
+	// refused here instead of burning everything the vault held.
+	sweepTo, err := wallet.NormalizeAddress(*to)
+	if err != nil {
+		log.Fatalf("bad -to address: %v", err)
+	}
+	*to = sweepTo
 	w, err := loadWallet(*walletPath)
 	if err != nil {
 		log.Fatalf("wallet: %v", err)

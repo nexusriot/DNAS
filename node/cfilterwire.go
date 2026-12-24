@@ -41,7 +41,14 @@ package node
 // instead — the heights that happen to survive pruning — would be the one
 // answer that is actually dangerous: the client would read the gaps as blocks
 // that touched no addresses.
+//
+// Filters are built per request from block bodies, so the request is charged
+// to the upload budget — checked before the work, charged for what it produced
+// — and a peer over budget is not answered until it refills.
 func (n *Node) onGetCFilters(p *peer, from, to uint64) {
+	if !n.uploadOpen(p) {
+		return
+	}
 	base := n.chain.BodyHeight()
 	start := from
 	if start < base {
@@ -51,6 +58,11 @@ func (n *Node) onGetCFilters(p *peer, from, to uint64) {
 	if count := rangeCount(start, to, maxCFilterBatch); count > 0 {
 		reply.Filters = n.chain.BlockFiltersFrom(start, count)
 	}
+	size := 0
+	for i := range reply.Filters {
+		size += cfilterUploadBytes + len(reply.Filters[i].Data)/2
+	}
+	n.chargeUpload(p, size)
 	n.cfiltersServed.Add(uint64(len(reply.Filters)))
 	p.send(reply)
 }
@@ -67,6 +79,9 @@ func (n *Node) onCFilters(p *peer, m Message) {
 
 // onGetCFHeaders serves a stretch of the filter-header chain.
 func (n *Node) onGetCFHeaders(p *peer, from, to uint64) {
+	if !n.uploadOpen(p) {
+		return // over its upload budget; see onGetCFilters
+	}
 	base := n.chain.FilterHeaderBase()
 	start := from
 	if start < base {
@@ -79,6 +94,7 @@ func (n *Node) onGetCFHeaders(p *peer, from, to uint64) {
 	if count := rangeCount(start, to, maxCFHeaderBatch); count > 0 {
 		reply.CFHeaders = n.chain.FilterHeadersFrom(start, count)
 	}
+	n.chargeUpload(p, len(reply.CFHeaders)*cfheaderUploadBytes)
 	n.cfheadersServed.Add(uint64(len(reply.CFHeaders)))
 	p.send(reply)
 }

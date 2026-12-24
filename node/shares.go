@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nexusriot/DNAS/core"
+	"github.com/nexusriot/DNAS/wallet"
 )
 
 // Pool-style share submission, and the long poll that makes external mining
@@ -205,8 +206,20 @@ func (n *Node) submitShareChecked(b core.Block, shareBits uint32, creditTo strin
 	if len(b.Transactions) == 0 || !b.Transactions[0].IsCoinbase() {
 		return ShareResult{}, errors.New("share has no coinbase to credit")
 	}
+	// The share target is derived from the block's difficulty, so the
+	// difficulty has to be the chain's and not the submitter's choice: a block
+	// claiming the easiest target would otherwise make every 256th hash a share.
+	if want := n.chain.NextBits(); b.Bits != want {
+		return ShareResult{}, fmt.Errorf("share difficulty bits %#x are not the chain's next %#x", b.Bits, want)
+	}
 	if !core.MeetsShareTarget(b.Hash, shareBits) {
 		return ShareResult{}, errors.New("hash does not meet the share target")
+	}
+	if creditTo == "" {
+		// The coinbase recipient becomes a ledger key: it must be an address.
+		if err := wallet.ValidateAddress(b.Transactions[0].To); err != nil {
+			return ShareResult{}, fmt.Errorf("share coinbase does not pay a valid address: %w", err)
+		}
 	}
 	if !n.shares.claim(tip.Hash, b.Hash) {
 		return ShareResult{}, errors.New("duplicate share: this work was already credited")
@@ -218,6 +231,10 @@ func (n *Node) submitShareChecked(b core.Block, shareBits uint32, creditTo strin
 	if b.HasValidPoW() {
 		if err := n.SubmitMinedBlock(b); err == nil {
 			isBlock = true
+		} else {
+			// Work that met the real target and was still refused is a lost
+			// block: say so, or a pool that can never win one looks healthy.
+			Warnf("share met the block target but the chain refused it", "height", b.Index, "err", err)
 		}
 	}
 	addr := creditTo

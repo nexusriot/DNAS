@@ -384,6 +384,9 @@ func (m *Mempool) admissibleLocked(tx Transaction, replacing string) error {
 		return fmt.Errorf("sender cannot afford its queued transactions: %d needed, %d spendable "+
 			"(including %d pending from the mempool)", total, spendable, m.pendingCreditLocked(tx.From))
 	}
+	if err := m.assetFeasibleLocked(tx, replacing); err != nil {
+		return err
+	}
 	if _, err := m.packageLimitsLocked(tx); err != nil {
 		return err
 	}
@@ -515,20 +518,39 @@ func (m *Mempool) Add(tx Transaction) (bool, error) {
 	// "Full" means either budget: too many transactions, or too many bytes. A big
 	// transaction can therefore need to displace SEVERAL small ones to fit, which
 	// is the whole point — it is asking for their room.
+	//
+	// The eviction is all or nothing. Victims are taken one at a time, cheapest
+	// first, and the arrival can still lose at any step — to a victim that
+	// out-bids it, or to its own predecessor. If it does, everything it had
+	// displaced so far is put back: otherwise a transaction that was never
+	// admitted, and so never paid for anything, has emptied the pool of
+	// everyone cheaper than it, and can do so again as the pool refills.
+	type evicted struct {
+		hash string
+		tx   Transaction
+	}
+	var victims []evicted
+	refuse := func(why string) (bool, error) {
+		for i := len(victims) - 1; i >= 0; i-- {
+			m.insertLocked(victims[i].hash, victims[i].tx)
+		}
+		return false, errors.New(why)
+	}
 	for m.overBudgetLocked(size) {
 		victimHash, victimRate := m.evictionCandidateLocked()
 		if victimHash == "" {
-			return false, errors.New("mempool full and nothing may be evicted")
+			return refuse("mempool full and nothing may be evicted")
 		}
 		if txRate(tx) <= victimRate {
-			return false, errors.New("mempool full and fee rate too low")
+			return refuse("mempool full and fee rate too low")
 		}
 		victim := m.txs[victimHash]
 		if victim.From == tx.From && victim.Nonce < tx.Nonce {
 			// The only room to be had is this sender's own predecessor. Taking it would
 			// strand the arriving transaction behind the gap it created, so it loses.
-			return false, errors.New("mempool full: this sender cannot displace its own queue to add to it")
+			return refuse("mempool full: this sender cannot displace its own queue to add to it")
 		}
+		victims = append(victims, evicted{victimHash, victim})
 		m.deleteLocked(victimHash)
 	}
 	m.insertLocked(h, tx)
@@ -740,6 +762,7 @@ func (m *Mempool) reconcileSendersLocked() int {
 		sort.Slice(nonces, func(i, j int) bool { return nonces[i] < nonces[j] })
 		want := confirmed
 		var total uint64
+		assets := m.newAssetRun(sender)
 		for _, n := range nonces {
 			h := byNonce[n]
 			keep := n == want
@@ -747,6 +770,12 @@ func (m *Mempool) reconcileSendersLocked() int {
 				if total = addSat(total, txCoinCost(m.txs[h])); total > spendable {
 					keep = false
 				}
+			}
+			// The asset half of the same rule (see assetRun): a transfer or
+			// burn of units the sender will not hold, a mint the asset cannot
+			// take, a seal of nothing.
+			if keep && assets.step(m.txs[h]) != nil {
+				keep = false
 			}
 			if !keep {
 				m.deleteLocked(h)
@@ -1213,7 +1242,20 @@ func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map
 				return false
 			}
 		case tx.IsAssetTransfer():
-			return s.balance >= senderFee(tx) && s.assets[tx.AssetID] >= tx.Amount
+			if s.balance < senderFee(tx) || s.assets[tx.AssetID] < tx.Amount {
+				return false
+			}
+			// Mirrors applyAssetTransfer: the credit may not take the
+			// recipient's holding past the cap. Checked against the simulated
+			// holding, so two transfers that each fit alone and not together
+			// are not both selected.
+			if tx.To != tx.From {
+				have := get(tx.To).assets[tx.AssetID]
+				if have+tx.Amount < have || have+tx.Amount > MaxAssetSupply {
+					return false
+				}
+			}
+			return true
 		default:
 			return s.balance >= txCoinCost(tx)
 		}

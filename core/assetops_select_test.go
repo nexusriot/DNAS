@@ -26,8 +26,24 @@ func opChain(t *testing.T) (*Blockchain, *Mempool, *wallet.Wallet, string) {
 	return bc, NewMempoolWithPolicy(64, 0).UseAccounts(bc), issuer, id
 }
 
+// poolHolding returns a mempool bound to bc that already holds txs, admitted
+// before it was bound. Admission now refuses an asset transaction its sender's
+// queue cannot back (mempool_assets.go), but a pool can still come to hold one —
+// the chain moves under it between Reconciles — and selection is the last line
+// that keeps it out of a block. These tests are about that line.
+func poolHolding(t *testing.T, bc *Blockchain, txs ...Transaction) *Mempool {
+	t.Helper()
+	mp := NewMempoolWithPolicy(64, 0)
+	for i, tx := range txs {
+		if ok, err := mp.Add(tx); !ok {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	return mp.UseAccounts(bc)
+}
+
 func TestSelectNeverPutsTwoUnbackedBurnsInABlock(t *testing.T) {
-	bc, mp, issuer, id := opChain(t)
+	bc, bound, issuer, id := opChain(t)
 	held := bc.Account(issuer.Address()).Assets[id]
 	if held == 0 {
 		t.Fatal("issuer holds no asset to burn")
@@ -35,12 +51,14 @@ func TestSelectNeverPutsTwoUnbackedBurnsInABlock(t *testing.T) {
 
 	// Two burns of the whole holding. Each is affordable on its own; together
 	// they burn twice what exists.
-	if ok, err := mp.Add(opTx(t, issuer, id, AssetOpBurn, held, 1)); !ok {
+	first, second := opTx(t, issuer, id, AssetOpBurn, held, 1), opTx(t, issuer, id, AssetOpBurn, held, 2)
+	if ok, err := bound.Add(first); !ok {
 		t.Fatalf("first burn: %v", err)
 	}
-	if ok, err := mp.Add(opTx(t, issuer, id, AssetOpBurn, held, 2)); !ok {
-		t.Fatalf("second burn: %v", err)
+	if ok, _ := bound.Add(second); ok {
+		t.Fatal("admission took a second burn of units the first already burns")
 	}
+	mp := poolHolding(t, bc, first, second)
 
 	sel := mp.Select(bc, 10)
 	burns := 0
@@ -57,17 +75,19 @@ func TestSelectNeverPutsTwoUnbackedBurnsInABlock(t *testing.T) {
 }
 
 func TestSelectNeverPutsTwoMintsPastTheCapInABlock(t *testing.T) {
-	bc, mp, issuer, id := opChain(t)
+	bc, bound, issuer, id := opChain(t)
 	held := bc.Account(issuer.Address()).Assets[id]
 
 	// Each mint alone fits under the cap; the pair does not.
 	room := MaxAssetSupply - held
-	if ok, err := mp.Add(opTx(t, issuer, id, AssetOpMint, room, 1)); !ok {
+	first, second := opTx(t, issuer, id, AssetOpMint, room, 1), opTx(t, issuer, id, AssetOpMint, room, 2)
+	if ok, err := bound.Add(first); !ok {
 		t.Fatalf("first mint: %v", err)
 	}
-	if ok, err := mp.Add(opTx(t, issuer, id, AssetOpMint, room, 2)); !ok {
-		t.Fatalf("second mint: %v", err)
+	if ok, _ := bound.Add(second); ok {
+		t.Fatal("admission took a second mint past the cap")
 	}
+	mp := poolHolding(t, bc, first, second)
 
 	sel := mp.Select(bc, 10)
 	mints := 0

@@ -98,8 +98,12 @@ func (sw *SPVWallet) label(addr string) string { return sw.Labels[addr] }
 // require the address to be watched: labelling a counterparty you have not added
 // is exactly how an address book gets built.
 func (sw *SPVWallet) setLabel(addr, text string) error {
-	if err := wallet.ValidateAddress(addr); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(addr); err != nil {
 		return err
+	} else {
+		addr = canonical
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -202,8 +206,12 @@ func (sw *SPVWallet) importWatchOnly(exp WatchOnlyExport) (int, error) {
 	}
 	added := 0
 	for _, e := range exp.Addresses {
-		if err := wallet.ValidateAddress(e.Address); err != nil {
+		// Normalized, not just validated: the hex spelling is case-insensitive to
+		// the checksum but not to the ledger, so only the canonical form may be used.
+		if canonical, err := wallet.NormalizeAddress(e.Address); err != nil {
 			return added, fmt.Errorf("invalid address %q: %w", e.Address, err)
+		} else {
+			e.Address = canonical
 		}
 		if sw.addAddress(e.Address) {
 			added++

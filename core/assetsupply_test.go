@@ -152,12 +152,17 @@ func TestSelectRespectsSeal(t *testing.T) {
 	t.Cleanup(restoreUpgrades)
 
 	bc, issuer, id := issuedChain(t)
-	mp := NewMempoolWithPolicy(64, 0).UseAccounts(bc)
-	for _, tx := range []Transaction{sealTx(t, issuer, id, 1), opTx(t, issuer, id, AssetOpMint, 10, 2)} {
-		if ok, err := mp.Add(tx); !ok || err != nil {
-			t.Fatalf("add %s: ok=%v err=%v", tx.AssetOp.Op, ok, err)
-		}
+	seal, mint := sealTx(t, issuer, id, 1), opTx(t, issuer, id, AssetOpMint, 10, 2)
+	// Admission refuses the mint outright once the seal is queued ahead of it;
+	// selection must hold the same line for a pool that came to hold both.
+	bound := NewMempoolWithPolicy(64, 0).UseAccounts(bc)
+	if ok, err := bound.Add(seal); !ok || err != nil {
+		t.Fatalf("add seal: ok=%v err=%v", ok, err)
 	}
+	if ok, _ := bound.Add(mint); ok {
+		t.Fatal("admission took a mint queued behind a seal of the same asset")
+	}
+	mp := poolHolding(t, bc, seal, mint)
 	sel := mp.Select(bc, 10)
 	if len(sel) != 1 || sel[0].AssetOp.Op != AssetOpSeal {
 		t.Fatalf("selected %d transactions; want the seal alone", len(sel))

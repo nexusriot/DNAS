@@ -533,6 +533,16 @@ func (bc *Blockchain) extendFilterHeadersLocked(b Block) {
 	prev := ""
 	if n := len(bc.filterHeaders); n > 0 {
 		prev = bc.filterHeaders[n-1]
+	} else if bc.filterBase > 0 {
+		// A chain seeded from a snapshot has no header for the block below this
+		// one — it never saw that body. Folding from "" here would treat this
+		// block as if it were genesis and yield a header, for it and for every
+		// block after it, that no other node computes: the "values that match
+		// no other node" the snapshot path sets filterBase to avoid. So there is
+		// still nothing to serve, and the base moves up with the tip until
+		// AdoptFilterHeaders installs a verified chain to extend.
+		bc.filterBase = b.Index + 1
+		return
 	}
 	next, err := FoldFilterHeaders(prev, []BlockFilter{BuildBlockFilter(b)})
 	if err != nil || len(next) != 1 {

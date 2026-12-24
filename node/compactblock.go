@@ -88,60 +88,130 @@ type pendingBlock struct {
 	deadline time.Time
 }
 
-// blockAssembly holds reconstructions in progress, keyed by block hash.
+// pendingKey names one reconstruction: a block, and the peer whose compact
+// announcement it was built from.
+type pendingKey struct {
+	hash string
+	from *peer
+}
+
+// blockAssembly holds reconstructions in progress, keyed by block hash AND by
+// the peer being asked for the missing transactions.
+//
+// Keyed by hash alone, a second compact announcement of the same block from
+// another peer replaced the first: the transactions already requested from the
+// honest announcer were then refused when they arrived (they were no longer
+// "from" the entry's peer), and a peer that re-announced in a loop and never
+// answered could hold every block back until the next one arrived. Each
+// announcer now gets its own reconstruction, and whichever completes first
+// delivers the block.
 type blockAssembly struct {
 	mu      sync.Mutex
-	pending map[string]*pendingBlock
+	pending map[pendingKey]*pendingBlock
 }
 
 func newBlockAssembly() *blockAssembly {
-	return &blockAssembly{pending: make(map[string]*pendingBlock)}
+	return &blockAssembly{pending: make(map[pendingKey]*pendingBlock)}
 }
 
 // put records a partial reconstruction, evicting the oldest when full and
-// dropping anything that has timed out.
-func (a *blockAssembly) put(hash string, pb *pendingBlock, now time.Time) {
+// dropping anything that has timed out. A reconstruction already waiting on
+// the same peer for the same block is kept as it is: re-announcing must not
+// restart the clock.
+func (a *blockAssembly) put(hash string, pb *pendingBlock, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for h, p := range a.pending {
+	for k, p := range a.pending {
 		if now.After(p.deadline) {
-			delete(a.pending, h)
+			delete(a.pending, k)
 		}
 	}
+	key := pendingKey{hash: hash, from: pb.from}
+	if _, live := a.pending[key]; live {
+		return false
+	}
 	for len(a.pending) >= maxPendingBlocks {
-		var oldest string
+		var oldest pendingKey
 		var at time.Time
-		for h, p := range a.pending {
-			if oldest == "" || p.deadline.Before(at) {
-				oldest, at = h, p.deadline
+		first := true
+		for k, p := range a.pending {
+			if first || p.deadline.Before(at) {
+				oldest, at, first = k, p.deadline, false
 			}
 		}
 		delete(a.pending, oldest)
 	}
-	a.pending[hash] = pb
+	a.pending[key] = pb
+	return true
 }
 
 // take removes and returns a reconstruction, if it is still waiting.
 //
 // Only the peer the transactions were requested FROM may complete a
-// reconstruction (from == nil skips the check, for tests). Any peer could
-// otherwise take another's pending block by hash with junk transactions and
-// have the fallback full-block request sent to itself instead.
+// reconstruction (with no peer given, any reconstruction of that block is
+// taken — for tests). Any peer could otherwise take another's pending block by
+// hash with junk transactions and have the fallback full-block request sent to
+// itself instead.
 func (a *blockAssembly) take(hash string, now time.Time, from ...*peer) (*pendingBlock, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	pb, ok := a.pending[hash]
-	if !ok {
+	var (
+		key pendingKey
+		pb  *pendingBlock
+	)
+	if len(from) == 1 && from[0] != nil {
+		key = pendingKey{hash: hash, from: from[0]}
+		pb = a.pending[key]
+	} else {
+		for k, p := range a.pending {
+			if k.hash == hash {
+				key, pb = k, p
+				break
+			}
+		}
+	}
+	if pb == nil {
 		return nil, false
 	}
-	if len(from) == 1 && from[0] != nil && pb.from != nil && pb.from != from[0] {
-		return nil, false
-	}
-	delete(a.pending, hash)
+	delete(a.pending, key)
 	if now.After(pb.deadline) {
 		return nil, false
 	}
 	return pb, true
+}
+
+// dropFrom forgets every reconstruction waiting on p and returns their
+// headers: p is gone, so the transactions it was asked for are not coming.
+func (a *blockAssembly) dropFrom(p *peer) []core.Header {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []core.Header
+	for k, pb := range a.pending {
+		if k.from == p {
+			out = append(out, pb.header)
+			delete(a.pending, k)
+		}
+	}
+	return out
+}
+
+// refetchPending asks another peer, in full, for each block p was in the
+// middle of supplying compactly when it went away. Without this the block was
+// simply not fetched: nothing times a reconstruction out into a request, so it
+// arrived only when someone announced it again or the next block triggered a
+// header sync.
+func (n *Node) refetchPending(p *peer) {
+	for _, h := range n.assembly.dropFrom(p) {
+		if n.seenBlk.has(h.Hash) {
+			continue
+		}
+		for _, q := range n.peerList() {
+			if q != p && q.servesBlocks() {
+				q.send(Message{Type: MsgGetData, Index: h.Index, Hash: h.Hash})
+				break
+			}
+		}
+	}
 }
 
 func (a *blockAssembly) len() int {
@@ -241,13 +311,15 @@ func (n *Node) onCompactBlock(p *peer, cb *CompactBlock) {
 		n.completeBlock(p, cb.Header, txs)
 		return
 	}
-	n.assembly.put(hash, &pendingBlock{
+	if !n.assembly.put(hash, &pendingBlock{
 		header:   cb.Header,
 		txs:      txs,
 		missing:  missing,
 		from:     p,
 		deadline: time.Now().Add(pendingBlockTTL),
-	}, time.Now())
+	}, time.Now()) {
+		return // already waiting on this peer for this block
+	}
 	Debugf("compact block needs transactions", "hash", short(hash),
 		"missing", len(missing), "of", len(cb.ShortIDs))
 	p.send(Message{Type: MsgGetBlockTxn, Index: cb.Header.Index, Hash: hash, Indexes: missing})
@@ -265,11 +337,24 @@ func (n *Node) onGetBlockTxn(p *peer, index uint64, hash string, indexes []uint3
 	if len(indexes) > core.MaxBlockTxs {
 		indexes = indexes[:core.MaxBlockTxs]
 	}
+	// A real request names each missing position once, in ascending order
+	// (that is how onCompactBlock builds it). One that repeats a position is
+	// asking for the same transaction many times over — the largest one in
+	// the block, a thousand times, for one small message — and is refused.
+	// The answer is charged to the upload budget like any other body served.
 	txs := make([]core.Transaction, 0, len(indexes))
-	for _, i := range indexes {
+	size := 0
+	for k, i := range indexes {
+		if k > 0 && i <= indexes[k-1] {
+			return
+		}
 		if int(i) < len(b.Transactions) {
 			txs = append(txs, b.Transactions[i])
+			size += b.Transactions[i].Size()
 		}
+	}
+	if !n.chargeUpload(p, size) {
+		return
 	}
 	p.send(Message{Type: MsgBlockTxn, Hash: hash, Txs: txs})
 }

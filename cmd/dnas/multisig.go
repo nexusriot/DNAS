@@ -155,8 +155,12 @@ func multisigPropose(args []string) {
 	if len(members) == 0 || *to == "" || *amount == "" {
 		log.Fatal("multisig propose: -pubkeys, -to and -amount are required")
 	}
-	if err := wallet.ValidateAddress(*to); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(*to); err != nil {
 		log.Fatalf("invalid recipient: %v", err)
+	} else {
+		*to = canonical
 	}
 	addr, err := wallet.MultisigAddress(*threshold, members)
 	if err != nil {

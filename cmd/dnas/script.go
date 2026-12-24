@@ -218,8 +218,12 @@ func scriptSpend(args []string) {
 	if err != nil {
 		log.Fatalf("bad -amount: %v", err)
 	}
-	if err := wallet.ValidateAddress(*to); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(*to); err != nil {
 		log.Fatalf("bad -to address: %v", err)
+	} else {
+		*to = canonical
 	}
 
 	acc, err := provenAccount(base, sf.Address)

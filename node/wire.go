@@ -206,6 +206,11 @@ func (mr *msgReader) Decode(m *Message) error {
 			return fmt.Errorf("peer announced a %d-byte %s message, over the %d cap for that type",
 				length, t, cap)
 		}
+	} else if hdr[0] == wireBinary && int(length) > smallMsgCap {
+		// Likewise for a binary frame: every node writes the type first and
+		// every type that may be large has a short name, so a large frame
+		// whose head does not read as one is refused before it is allocated.
+		return fmt.Errorf("peer announced a %d-byte binary message with no leading type", length)
 	} else if hdr[0] == wireJSON && int(length) > smallMsgCap {
 		// A JSON frame whose head is not the layout this node writes (`"type"`
 		// first, as encoding/json emits Message's first field) has no type to
@@ -236,7 +241,18 @@ func (mr *msgReader) Decode(m *Message) error {
 		}
 		return nil
 	case wireBinary:
-		return decodeMessageBinary(payload, m)
+		if err := decodeMessageBinary(payload, m); err != nil {
+			return err
+		}
+		// The cap above was applied to the type peeked from the frame's head.
+		// When that could not be read (a type name too long to be a real one),
+		// nothing bounded the frame but the global ceiling: check it now, as
+		// the JSON path does.
+		if cap := maxPayloadFor(m.Type); len(payload) > cap {
+			return fmt.Errorf("peer sent a %d-byte %s message, over the %d cap for that type",
+				len(payload), short(string(m.Type)), cap)
+		}
+		return nil
 	default:
 		return fmt.Errorf("unrecognized wire frame format %#x", hdr[0])
 	}
@@ -427,13 +443,21 @@ func encodeMessageBinary(m Message) []byte {
 func decodeMessageBinary(data []byte, m *Message) error {
 	r := &rbuf{b: data}
 	*m = Message{}
-	for {
+	for first := true; ; first = false {
 		tag := r.byte()
 		if r.err != nil {
 			return r.err
 		}
 		if tag == fEnd {
 			return r.err
+		}
+		// The type is the first field and appears once — that is how every
+		// node writes it, and it is what the per-type size cap is read from
+		// before the payload is allocated. A frame that names its type later,
+		// or names a second one, is a frame whose cap was chosen under one
+		// name and whose handler would be chosen under another.
+		if (tag == fType) != first {
+			return fmt.Errorf("wire message type must be the first field, once")
 		}
 		switch tag {
 		case fType:
@@ -485,7 +509,7 @@ func decodeMessageBinary(data []byte, m *Message) error {
 			if r.err != nil {
 				return r.err
 			}
-			hs := make([]core.Header, 0, n)
+			hs := make([]core.Header, 0, prealloc(n))
 			for i := 0; i < n; i++ {
 				h, err := core.DecodeHeader(r.blob())
 				if err != nil {
@@ -503,7 +527,7 @@ func decodeMessageBinary(data []byte, m *Message) error {
 			if r.err != nil {
 				return r.err
 			}
-			idx := make([]uint32, 0, n)
+			idx := make([]uint32, 0, prealloc(n))
 			for i := 0; i < n; i++ {
 				idx = append(idx, uint32(r.u64()))
 			}
@@ -537,7 +561,7 @@ func decodeMessageBinary(data []byte, m *Message) error {
 			if r.err != nil {
 				return r.err
 			}
-			as := make([]PeerAddr, 0, n)
+			as := make([]PeerAddr, 0, prealloc(n))
 			for i := 0; i < n && r.err == nil; i++ {
 				a := PeerAddr{Addr: r.str()}
 				a.Time = int64(r.u64())

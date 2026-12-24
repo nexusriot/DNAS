@@ -35,8 +35,12 @@ func runFaucet(args []string) {
 		}
 		target = w.Address()
 	}
-	if err := wallet.ValidateAddress(target); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(target); err != nil {
 		log.Fatalf("invalid address: %v", err)
+	} else {
+		target = canonical
 	}
 
 	base := ensureHTTP(*apiAddr)

@@ -53,7 +53,7 @@ a given address and returns it with a `reference` and a `dnas:` URI;
 `GET /invoice/{id}` reports `pending` / `paid` / `expired`. On each block (and
 after a reorg) the node matches coin outputs to open invoices — a memo carrying
 the reference wins, otherwise the oldest open invoice for that address and
-amount — and publishes a `paid` event on `/events`. The book is in memory: a
+amount — and publishes a `paid` event on `/events`. A reorg is followed, not just scanned past: an invoice whose paying block was replaced goes back to `pending` (or is re-settled at the height the payment was re-mined), and `confirmations` only ever counts blocks on the current chain. There is no "unpaid" event — a consumer acting on `paid` should wait for the confirmations it needs, or watch for `reorg`. The book is in memory: a
 restart forgets open invoices.
 
 **JSON-RPC 2.0** (`jsonrpc.go`): `POST /rpc` exposes every JSON route of the

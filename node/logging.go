@@ -1,9 +1,11 @@
 package node
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -97,18 +99,18 @@ func Logf(l Level, event string, fields ...any) {
 		return
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `{"level":%q,"event":%q`, l.String(), event)
+	fmt.Fprintf(&b, `{"level":%s,"event":%s`, jsonString(l.String()), jsonString(event))
 	for i := 0; i+1 < len(fields); i += 2 {
-		fmt.Fprintf(&b, `,%q:`, fmt.Sprint(fields[i]))
+		fmt.Fprintf(&b, `,%s:`, jsonString(fmt.Sprint(fields[i])))
 		switch v := fields[i+1].(type) {
 		case string:
-			fmt.Fprintf(&b, "%q", v)
+			b.WriteString(jsonString(v))
 		case error:
-			fmt.Fprintf(&b, "%q", v.Error())
+			b.WriteString(jsonString(v.Error()))
 		case bool, int, int64, uint64, float64:
 			fmt.Fprintf(&b, "%v", v)
 		default:
-			fmt.Fprintf(&b, "%q", fmt.Sprint(v))
+			b.WriteString(jsonString(fmt.Sprint(v)))
 		}
 	}
 	b.WriteString("}")
@@ -119,9 +121,32 @@ func Logf(l Level, event string, fields ...any) {
 func pairs(fields []any) string {
 	var parts []string
 	for i := 0; i+1 < len(fields); i += 2 {
-		parts = append(parts, fmt.Sprintf("%v=%v", fields[i], fields[i+1]))
+		parts = append(parts, fmt.Sprintf("%v=%s", fields[i], logValue(fields[i+1])))
 	}
 	return strings.Join(parts, " ")
+}
+
+// logValue renders one value for the prose form. A value that could be mistaken
+// for more than one field — or, with a newline in it, for another log line — is
+// quoted; values come from peers and miners as often as from this node.
+func logValue(v any) string {
+	s := fmt.Sprint(v)
+	for _, r := range s {
+		if r <= ' ' || r == '"' || r == '=' || r == 0x7f || !strconv.IsPrint(r) {
+			return strconv.Quote(s)
+		}
+	}
+	return s
+}
+
+// jsonString is s as a JSON string. (%q writes Go escapes such as \x01 and \a,
+// which are not JSON.)
+func jsonString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	return string(b)
 }
 
 // Convenience wrappers, so call sites read as the thing they are reporting.

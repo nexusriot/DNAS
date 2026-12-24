@@ -10,10 +10,13 @@ import (
 // identical state roots, and that the state root is part of the block hash (so a
 // light client can trust it once the header's PoW is verified).
 func TestStateRootDeterministicAndCommitted(t *testing.T) {
+	// One real address for both chains: a coinbase recipient is held to the
+	// address rule once checkedaddresses is active.
+	miner, _ := wallet.New()
 	build := func() Block {
 		bc := NewBlockchain()
 		for i := 0; i < 3; i++ {
-			if err := bc.AddBlock(mineOn(t, bc, "dnasminer", nil)); err != nil {
+			if err := bc.AddBlock(mineOn(t, bc, miner.Address(), nil)); err != nil {
 				t.Fatal(err)
 			}
 		}

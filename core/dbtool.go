@@ -130,13 +130,15 @@ func VerifyStore(path string) (VerifyReport, error) {
 				"a pruned store cannot be replayed without one", from, statePath(path))
 			return rep, nil
 		}
+		// Checked before the height sizes anything: it comes from a sidecar file,
+		// and a corrupt one would otherwise allocate (or overflow) on its say-so.
+		if snap.Height >= uint64(len(blocks)) {
+			rep.BadAt = from
+			rep.Problem = "state snapshot claims a height above the store"
+			return rep, nil
+		}
 		headers := make([]Header, snap.Height+1)
 		for i := range headers {
-			if i >= len(blocks) {
-				rep.BadAt = from
-				rep.Problem = "state snapshot claims a height above the store"
-				return rep, nil
-			}
 			headers[i] = blocks[i].Header()
 		}
 		seeded, err := NewFromSnapshotWithBodies(snap, headers, recentBodies(blocks, snap.Height))

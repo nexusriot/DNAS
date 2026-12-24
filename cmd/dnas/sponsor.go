@@ -67,11 +67,19 @@ func sponsorRequest(args []string) {
 	if *keyFile == "" || *to == "" || *amount == "" || *payer == "" {
 		log.Fatal("sponsor request: -key, -to, -amount and -payer are all required")
 	}
-	if err := wallet.ValidateAddress(*to); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(*to); err != nil {
 		log.Fatalf("invalid recipient: %v", err)
+	} else {
+		*to = canonical
 	}
-	if err := wallet.ValidateAddress(*payer); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(*payer); err != nil {
 		log.Fatalf("invalid fee payer: %v", err)
+	} else {
+		*payer = canonical
 	}
 	value, err := core.ParseAmount(*amount)
 	if err != nil {

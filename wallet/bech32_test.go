@@ -305,3 +305,28 @@ func TestBech32IsStillPreferredWhenCanonicalFails(t *testing.T) {
 		t.Fatal("a mistyped bech32 address was accepted")
 	}
 }
+
+// The checksum is over the decoded bytes, so an upper-cased hex address
+// validates — and names a different account, because the ledger is keyed by the
+// string and a key's address is always lower-case. NormalizeAddress returned it
+// unchanged as "canonical"; coin sent to it could never be spent.
+func TestNormalizeAddressLowerCasesHex(t *testing.T) {
+	w, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := w.Address()
+	for _, spelled := range []string{
+		AddressPrefix + strings.ToUpper(want[len(AddressPrefix):]),
+		AddressPrefix + strings.ToUpper(want[len(AddressPrefix):len(AddressPrefix)+6]) + want[len(AddressPrefix)+6:],
+		"  " + want + "\n",
+	} {
+		got, err := NormalizeAddress(spelled)
+		if err != nil {
+			t.Fatalf("NormalizeAddress(%q): %v", spelled, err)
+		}
+		if got != want {
+			t.Errorf("NormalizeAddress(%q) = %q, want the key's own address %q", spelled, got, want)
+		}
+	}
+}

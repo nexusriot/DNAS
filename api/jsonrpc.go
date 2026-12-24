@@ -198,6 +198,15 @@ func (s *Server) rpcOne(outer *http.Request, raw []byte) (RPCResponse, bool) {
 		inner.Header.Set("Idempotency-Key", k)
 	}
 	inner.Header.Set("Content-Type", "application/json")
+	// A call is charged what the same request would cost over REST. The outer
+	// POST /rpc paid one token whatever it carried, which made a batch of twenty
+	// snapshot reads cost the same as one cheap read.
+	if s.limiter != nil {
+		if ok, _ := s.limiter.allowN(clientKey(outer), routeCost(inner)); !ok {
+			return rpcFail(req.ID, rpcServerError, "rate limit exceeded; slow down",
+				map[string]int{"status": http.StatusTooManyRequests}), !notification
+		}
+	}
 	rec := httptest.NewRecorder()
 	rt.handler(rec, inner)
 

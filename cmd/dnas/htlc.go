@@ -101,6 +101,14 @@ func htlcSpend(args []string, claim bool) {
 	recipient := fs.String("recipient", "", "recipient public key hex (refund only; the counterparty)")
 	_ = fs.Parse(args)
 
+	// The sweep moves the contract's whole balance, so the destination gets the
+	// same check every other spending command makes: a mistyped address is
+	// refused here instead of burning everything the contract held.
+	sweepTo, err := wallet.NormalizeAddress(*to)
+	if err != nil {
+		log.Fatalf("bad -to address: %v", err)
+	}
+	*to = sweepTo
 	w, err := loadWallet(*walletPath)
 	if err != nil {
 		log.Fatalf("wallet: %v", err)

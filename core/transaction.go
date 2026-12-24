@@ -269,6 +269,19 @@ func CheckTxSanity(tx Transaction) error {
 		if tx.Issue.Supply == 0 || tx.Issue.Supply > MaxAssetSupply {
 			return fmt.Errorf("asset supply must be in 1..%d", MaxAssetSupply)
 		}
+		// The shape of a non-fungible issuance is a rule about the transaction
+		// alone, so it is checked here and not only in applyIssue: left to
+		// application, a malformed one is admitted, selected, and refused when
+		// the candidate is applied — the miner-stalling class described below.
+		// Application has always refused these, so no block's validity changes.
+		if tx.Issue.IsNonFungible() {
+			if err := validMetadata(tx.Issue.Metadata.String()); err != nil {
+				return err
+			}
+			if tx.Issue.Supply != 1 {
+				return fmt.Errorf("a non-fungible asset has a supply of exactly 1, got %d", tx.Issue.Supply)
+			}
+		}
 	case tx.IsAssetOp():
 		if tx.AssetID == "" {
 			return errors.New("an asset operation must name the asset it manages")
@@ -336,7 +349,11 @@ func checkOutputs(tx Transaction) error {
 	if tx.To != "" || tx.Amount != 0 {
 		return errors.New("a multi-output transfer must not also set to/amount")
 	}
-	if tx.AssetID != "" || tx.Issue != nil {
+	// AssetOp is named as well as the other two: with outputs present the
+	// multi-output branch of CheckTxSanity is taken and the asset-operation
+	// checks are skipped, but application dispatches on the operation first and
+	// refuses it there — after the mempool admitted it and a miner selected it.
+	if tx.AssetID != "" || tx.Issue != nil || tx.AssetOp != nil {
 		return errors.New("multi-output transfers carry coin, not assets")
 	}
 	for i, o := range tx.Outputs {

@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/nexusriot/DNAS/core"
+	"github.com/nexusriot/DNAS/wallet"
 )
 
 // A light client that re-downloads the whole header chain on every command is
@@ -78,11 +79,7 @@ func (c *headerCache) save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return wallet.WriteFileAtomic(path, data, 0o600)
 }
 
 // reset empties the cache, keeping its identity fields.

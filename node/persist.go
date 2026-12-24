@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/nexusriot/DNAS/core"
+	"github.com/nexusriot/DNAS/wallet"
 	"time"
 )
 
@@ -150,13 +151,51 @@ func writeJSONFile(path string, v any) {
 	if err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// A unique temp name and an fsync before the rename: two writers (the
+	// periodic save and shutdown) cannot tear each other's file, and a crash
+	// cannot leave an empty one in place of the last good copy.
+	if err := wallet.WriteFileAtomic(path, data, 0o644); err != nil {
 		log.Printf("persist %s: %v", filepath.Base(path), err)
+	}
+}
+
+// poolSaveInterval is how often the share ledger and PPLNS window are written
+// while the node runs.
+const poolSaveInterval = time.Minute
+
+// savePoolState writes the accounting that says who is owed what.
+func (n *Node) savePoolState() {
+	if n.cfg.StateDir == "" {
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		log.Printf("persist %s: %v", filepath.Base(path), err)
+	writeJSONFile(n.statePath(sharesFile), n.shares.snapshot())
+	writeJSONFile(n.statePath(poolFile), n.window.snapshot())
+}
+
+// poolSaveLoop persists the pool's accounting on a schedule. Everything else
+// saveState writes can be rebuilt from peers after a crash; this cannot, and
+// writing it only at a graceful shutdown meant a kill or a power cut lost every
+// share since the node started.
+func (n *Node) poolSaveLoop(every time.Duration) {
+	if n.cfg.StateDir == "" {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	var last uint64
+	for {
+		select {
+		case <-n.quit:
+			return
+		case <-t.C:
+			n.shares.mu.Lock()
+			now := n.shares.submitted
+			n.shares.mu.Unlock()
+			if now != last {
+				last = now
+				n.savePoolState()
+			}
+		}
 	}
 }
 

@@ -208,6 +208,14 @@ func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// explorerCSP is the explorer page's content security policy. Its scripts and
+// styles are inline (it is one self-contained file) and the verifier is
+// WebAssembly served from this origin, so those are allowed; everything else —
+// other origins, plugins, framing, form posts — is not.
+const explorerCSP = "default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
+	"style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
+	"form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+
 // explorer serves the self-contained web block explorer at the root path.
 func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -215,6 +223,13 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The page renders strings a stranger put on the chain. It escapes them, and
+	// this is the second line behind that: nothing loads or connects off-origin,
+	// and the page cannot be framed.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", explorerCSP)
 	_, _ = w.Write(explorerHTML)
 }
 
@@ -1204,6 +1219,11 @@ func (s *Server) chainStats(w http.ResponseWriter, r *http.Request) {
 		if err != nil || n < 2 {
 			writeErr(w, http.StatusBadRequest, "window must be at least 2 blocks")
 			return
+		}
+		// Every block in the window is loaded and walked; an unbounded window
+		// is a whole-chain read for the price of a small one.
+		if n > core.MaxStatsWindow {
+			n = core.MaxStatsWindow
 		}
 		window = n
 	}

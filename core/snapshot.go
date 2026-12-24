@@ -71,6 +71,13 @@ func VerifySnapshot(s Snapshot) error {
 	if root := stateRoot(memStateOf(s.Accounts)); root != s.Header.StateRoot {
 		return errors.New("account set does not hash to the header state root")
 	}
+	// Hashing to the root does not by itself pin the accounts: the leaf
+	// encoding is only unambiguous over well-formed ones (accountIsCanonical).
+	for addr, acc := range s.Accounts {
+		if err := accountIsCanonical(acc); err != nil {
+			return fmt.Errorf("account %q: %w", addr, err)
+		}
+	}
 	return nil
 }
 
@@ -122,7 +129,10 @@ func NewFromSnapshotWithBodies(s Snapshot, headers []Header, recent []Block) (*B
 	if err := VerifySnapshot(s); err != nil {
 		return nil, err
 	}
-	if uint64(len(headers)) != s.Height+1 {
+	// The emptiness check is separate because s.Height+1 wraps to zero at the top
+	// of the range, where an empty slice would pass the length test below and
+	// then be indexed.
+	if len(headers) == 0 || uint64(len(headers)) != s.Height+1 {
 		return nil, fmt.Errorf("need %d headers through the snapshot height, got %d", s.Height+1, len(headers))
 	}
 	if headers[0].Hash != GenesisBlock().Hash {

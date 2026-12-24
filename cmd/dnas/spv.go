@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"math/big"
@@ -329,6 +330,10 @@ func spvScan(base, addr string) error {
 	headers, filters, err := verifiedFilters(base)
 	if err != nil {
 		return err
+	}
+	// Nothing to scan is not "absent from every block": it is no answer at all.
+	if len(filters) == 0 {
+		return errors.New("the node served no filters for any height, so nothing could be scanned")
 	}
 	var matches []uint64
 	for _, f := range filters {

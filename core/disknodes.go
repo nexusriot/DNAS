@@ -189,6 +189,18 @@ func (s *diskNodeStore) GetNode(hash string) ([]byte, bool) {
 	}
 	out := make([]byte, n)
 	copy(out, buf[diskSlotHdr:diskSlotHdr+int(n)])
+	// The slot's key says which node was WRITTEN here, not that these are still
+	// its bytes. A payload that has rotted can decode cleanly as some other
+	// node, and a root computed through it is simply wrong: every valid block
+	// touching that path is refused as a state-root mismatch, and keeps being
+	// refused across restarts because the file persists. So the payload must
+	// hash to the key it is filed under; one that does not is a miss, which
+	// sends the caller to its rebuild-from-the-ledger fallback. Checked here
+	// rather than in Trie.load because only a store on disk can be wrong this
+	// way, and the in-memory path is the hot one.
+	if node, err := decodeNode(out); err != nil || node.hash() != hash {
+		return nil, false
+	}
 	return out, true
 }
 

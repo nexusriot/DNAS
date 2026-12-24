@@ -13,6 +13,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/nexusriot/DNAS/wallet"
 )
 
 // Account is the state tracked per address: a spendable coin balance, a nonce
@@ -556,11 +558,20 @@ type ReorgRefusedError struct {
 	ForkHeight uint64 // last block the two chains shared
 	Limit      int    // MaxReorgDepth, when the depth guard refused it
 	Checkpoint uint64 // checkpoint height, when the checkpoint guard refused it
+	// NoHistory is set when the fork point is below the state this node can
+	// roll back to (a chain seeded from a snapshot, or pruned), and
+	// HistoryFloor is the lowest fork height it could have followed.
+	NoHistory    bool
+	HistoryFloor uint64
 }
 
 func (e *ReorgRefusedError) Error() string {
 	if e.Limit > 0 {
 		return fmt.Sprintf("reorg too deep: would discard %d blocks (max %d)", e.Depth, e.Limit)
+	}
+	if e.NoHistory {
+		return fmt.Sprintf("reorg forks at height %d, below the history this node kept (it can roll back no further than %d)",
+			e.ForkHeight, e.HistoryFloor)
 	}
 	return fmt.Sprintf("reorg would discard the checkpointed block at height %d", e.Checkpoint)
 }
@@ -569,6 +580,9 @@ func (e *ReorgRefusedError) Error() string {
 func (e *ReorgRefusedError) Reason() string {
 	if e.Limit > 0 {
 		return "too_deep"
+	}
+	if e.NoHistory {
+		return "below_history"
 	}
 	return "below_checkpoint"
 }
@@ -623,6 +637,20 @@ func (bc *Blockchain) reorgLocked(fork int, suffix []Block) (bool, []Block, erro
 		}
 	}
 
+	// Rolling back to the fork point needs the undo log of every block above
+	// it, and a chain seeded from a snapshot (or pruned) has none at or below
+	// undoFloor. Applying the missing logs is a silent no-op, so the suffix
+	// would be validated against the wrong state and a perfectly good branch
+	// refused as "state root mismatch" — reported as a peer's invalid block,
+	// and retried with the same result forever. It is a refusal, and is
+	// reported as one. (A fresh fast sync is exposed to this for its first
+	// MaxReorgDepth blocks; a pruning node keeps more history than that.)
+	if uint64(fork) < bc.undoFloor {
+		return false, nil, &ReorgRefusedError{
+			Depth: len(bc.blocks) - 1 - fork, ForkHeight: uint64(fork),
+			NoHistory: true, HistoryFloor: bc.undoFloor,
+		}
+	}
 	state := cloneState(bc.state)
 	for i := len(bc.blocks) - 1; i > fork; i-- {
 		applyUndo(state, bc.undos[i])
@@ -1660,6 +1688,27 @@ func validateCoinbaseShape(cb Transaction, height uint64) error {
 	if len(cb.To) > MaxAddressBytes {
 		return fmt.Errorf("coinbase recipient too long (%d > %d)", len(cb.To), MaxAddressBytes)
 	}
+	// The reward may not be paid INTO a name record or an asset supply record.
+	// CheckTxSanity forbids every other transaction from naming a reserved state
+	// key, but it never sees the coinbase, so a miner could credit a balance to
+	// one. The next write to that record (a register, a renewal, a mint) stores
+	// it without the balance, the block stops conserving supply, and every
+	// candidate carrying such a transaction is refused — for a reason that
+	// names no transaction, so the miner cannot drop the offender and try again.
+	//
+	// Unconditional rather than height-activated, on the same argument as the
+	// rule in CheckTxSanity: such a key contains a NUL byte, which no wallet
+	// produces, so no chain has a block this changes the validity of.
+	if isReservedKey(cb.To) {
+		return errors.New("coinbase may not pay a name record's or an asset supply record's state key")
+	}
+	// From UpgradeCheckedAddresses the coinbase recipient is held to the same
+	// rule as every other recipient (checkTxAddresses defers it to here).
+	if IsUpgradeActive(UpgradeCheckedAddresses, height) {
+		if err := wallet.ValidateAddress(cb.To); err != nil {
+			return fmt.Errorf("coinbase recipient address %q: %w", cb.To, err)
+		}
+	}
 	if cb.Fee != 0 || cb.Expiry != 0 || cb.LockUntil != 0 {
 		return errors.New("coinbase must not set fee, expiry or lock_until")
 	}
@@ -1738,6 +1787,21 @@ func checkTxAtHeight(tx Transaction, height uint64) error {
 	// Height-activated rule (consensus upgrade): giving up minting (seal).
 	if tx.IsAssetOp() && tx.AssetOp.Op == AssetOpSeal && !IsUpgradeActive(UpgradeAssetSupply, height) {
 		return errors.New("sealing an asset's supply is not active at this height")
+	}
+	// A mint names the nonce of the issuance it derives its authority from, and
+	// that issuance must already be behind the sender. Without this an issuer
+	// could mint units of an id whose issuance is still ahead of it — minting a
+	// million, moving them on, and only then issuing "a supply of 1" — and the
+	// supply record created by that issuance would commit a total the real
+	// holdings already exceed, which is the one thing the record is for.
+	//
+	// Tied to UpgradeAssetSupply because that is where the committed total
+	// begins; below it a chain replays as it always did. An issuance at nonce N
+	// leaves the account above N, so no mint of an issued asset is affected.
+	if tx.IsAssetOp() && tx.AssetOp.Op == AssetOpMint && IsUpgradeActive(UpgradeAssetSupply, height) &&
+		tx.AssetOp.IssueNonce >= tx.Nonce {
+		return fmt.Errorf("mint names issuing nonce %d, which is not before this transaction's nonce %d",
+			tx.AssetOp.IssueNonce, tx.Nonce)
 	}
 	// Height-activated rule (consensus upgrade): script-authorized spends.
 	if tx.IsScript() && !IsUpgradeActive(UpgradeScript, height) {

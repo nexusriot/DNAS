@@ -179,7 +179,33 @@ func (b Block) SelfValid() error {
 	if len(b.Transactions) == 0 || !b.Transactions[0].IsCoinbase() {
 		return errors.New("first transaction must be coinbase")
 	}
+	// The merkle root does not, on its own, pin the transaction list: an odd
+	// layer is completed by repeating its last node, so [cb,t1,t2] and
+	// [cb,t1,t2,t2] hash to the same root. Such a copy carries the real
+	// block's header, hash and proof of work, and without this check it was
+	// "self-valid" — enough to occupy the real block's place in a seen-set or
+	// an orphan pool, or to show a light client the same payment twice.
+	if HasDuplicateTxs(b.Transactions) {
+		return errors.New("block repeats a transaction (mutated merkle tree)")
+	}
 	return nil
+}
+
+// HasDuplicateTxs reports whether a transaction list holds the same
+// transaction twice. No valid block does — a nonce is spent once — so a body
+// that does is a mutation of some other body with the same merkle root (see
+// SelfValid), and anything that authenticates a body by its merkle root alone
+// must also ask this.
+func HasDuplicateTxs(txs []Transaction) bool {
+	seen := make(map[string]struct{}, len(txs))
+	for _, tx := range txs {
+		h := tx.Hash()
+		if _, dup := seen[h]; dup {
+			return true
+		}
+		seen[h] = struct{}{}
+	}
+	return false
 }
 
 // Mine sets the merkle root and searches for a nonce whose hash meets the

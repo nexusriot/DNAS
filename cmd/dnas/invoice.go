@@ -175,8 +175,12 @@ func invoiceNew(args []string) {
 	case addr == "":
 		log.Fatal("invoice new: say where to be paid with -address or -key")
 	}
-	if err := wallet.ValidateAddress(addr); err != nil {
+	// Normalized, not just validated: the hex spelling is case-insensitive to
+	// the checksum but not to the ledger, so only the canonical form may be used.
+	if canonical, err := wallet.NormalizeAddress(addr); err != nil {
 		log.Fatalf("invalid address: %v", err)
+	} else {
+		addr = canonical
 	}
 
 	// The height the invoice starts from matters: without it, coin that arrived
@@ -522,7 +526,10 @@ func invoicePay(args []string) {
 	}
 	// The payment goes through the light wallet, so it is signed locally and the
 	// nonce and balance come from a state proof rather than the node's word.
-	sw := loadSPVWallet(*stateFile)
+	sw, err := loadSPVWallet(*stateFile)
+	if err != nil {
+		log.Fatalf("wallet state: %v", err)
+	}
 	amount := strings.TrimSuffix(core.FormatAmount(inv.Amount), " "+core.Ticker)
 	feeText := strings.TrimSuffix(core.FormatAmount(fee), " "+core.Ticker)
 	sw.send(base, *keyFile, "", []string{inv.Address, amount, feeText},

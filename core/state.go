@@ -48,6 +48,46 @@ func stateLeaf(addr string, acc Account) string {
 	return hashBytes([]byte(s))
 }
 
+// accountIsCanonical reports whether an account presented from OUTSIDE — in a
+// state proof or a snapshot — has a shape consensus could have produced.
+//
+// It exists because stateLeaf joins its fields with '|' and ':' and no length
+// prefixes. That is unambiguous for every account a chain can hold, since an
+// asset id is always "tok" or "nft" plus 32 hex digits (AssetID,
+// NonFungibleAssetID — holdings arise only from an issuance or from a mint
+// that reproduces such an id). It is NOT unambiguous over arbitrary maps: the
+// single "asset" `tokA:5|tokB` -> 7 writes the same leaf as tokA -> 5 and
+// tokB -> 7, and `owner:X|expires` -> 100 the same leaf as a name record owned
+// by X. A server could therefore hand a light client, or a node syncing from a
+// snapshot, a different account behind a perfectly valid proof or state root.
+//
+// Holding the ids to their real shape closes that without touching the
+// encoding (which is consensus): with ids that cannot contain a delimiter, the
+// rest of the leaf parses one way only. Everything else about an account is
+// left alone, so nothing a real chain holds is refused.
+func accountIsCanonical(acc Account) error {
+	for id := range acc.Assets {
+		if !isCanonicalAssetID(id) {
+			return fmt.Errorf("asset id %q is not one consensus derives", id)
+		}
+	}
+	return nil
+}
+
+// isCanonicalAssetID reports whether id has the form AssetID and
+// NonFungibleAssetID emit: "tok" or "nft" followed by 32 lowercase hex digits.
+func isCanonicalAssetID(id string) bool {
+	if len(id) != 35 || (id[:3] != "tok" && id[:3] != "nft") {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		if c := id[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // stateRoot is the root of an authenticated TRIE over the account set (see
 // trie.go), keyed by the hash of the address with stateLeaf as the committed
 // value.
@@ -256,6 +296,10 @@ func VerifyAccountProof(p AccountProof, root string) (valid, present bool) {
 	// has to be the commitment to the very account the caller is being shown.
 	if present {
 		if p.Proof.Value != stateLeaf(p.Address, p.Account) {
+			return false, false
+		}
+		// The leaf matching is not enough on its own: see accountIsCanonical.
+		if accountIsCanonical(p.Account) != nil {
 			return false, false
 		}
 		return true, true

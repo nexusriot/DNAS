@@ -422,6 +422,16 @@ func readNewPassphraseFor(what string) (string, error) {
 // since it would be trusted.
 func collectBackup(dir string, extra []string) (backupBundle, error) {
 	bundle := backupBundle{Version: backupBundleVersion, Network: core.NetworkName(), Files: map[string]string{}}
+	// A name `backup restore` would refuse is refused now, while the files are
+	// still there to be backed up properly. Restore rejects the WHOLE bundle on
+	// one name with a path in it, so `-add keys/cold.json` used to produce a
+	// backup that read back fine and could never be restored.
+	for _, name := range extra {
+		if !safeBackupName(name) {
+			return backupBundle{}, fmt.Errorf("-add %q is not a plain file name in the data directory; "+
+				"a bundle holding it could not be restored", name)
+		}
+	}
 	names := append(append([]string(nil), backupNames...), extra...)
 	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(dir, name))
@@ -473,6 +483,7 @@ func keyFilesIn(dir string) map[string]string {
 			Ciphertext string `json:"ciphertext"`
 			Salt       string `json:"salt"`
 			Kind       string `json:"kind"` // present only on an encrypted BLOB
+			Mnemonic   string `json:"mnemonic"`
 		}
 		if json.Unmarshal(data, &probe) != nil {
 			continue
@@ -483,7 +494,9 @@ func keyFilesIn(dir string) map[string]string {
 		if probe.Kind != "" {
 			continue
 		}
-		if probe.Seed != "" || (probe.Ciphertext != "" && probe.Salt != "") {
+		// A mnemonic file (an invoice seed) is key material too: every address
+		// derived from it is lost with it.
+		if probe.Seed != "" || probe.Mnemonic != "" || (probe.Ciphertext != "" && probe.Salt != "") {
 			found[e.Name()] = string(data)
 		}
 	}

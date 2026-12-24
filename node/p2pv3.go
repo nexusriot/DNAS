@@ -84,18 +84,41 @@ func (n *Node) chargeUpload(p *peer, size int) bool {
 // budgetBlocks cuts a block batch to what p's upload budget allows now. An
 // empty result is answered as "I do not have that range" (an empty batch),
 // which the asker treats as a lack mark and re-asks after its TTL.
+//
+// The batch is also cut at half the frame limit, whatever the budget says. A
+// fresh budget is as large as the largest frame and admits one block past
+// itself, so a full window of large blocks used to encode to more than a frame
+// can carry: the write failed, the connection closed, and the asker's next
+// connection — with a fresh budget — failed the same way. The asker re-asks
+// for what a short answer left out, so cutting early costs a round trip.
 func (n *Node) budgetBlocks(p *peer, blocks []core.Block) []core.Block {
-	if p.upload == nil {
-		return blocks
-	}
 	now := time.Now()
+	sent := 0
 	for i := range blocks {
-		if !p.upload.take(blockBytes(blocks[i]), now) {
+		size := blockBytes(blocks[i])
+		if i > 0 && sent+size > maxFrame/2 {
 			return blocks[:i]
 		}
+		if !p.upload.take(size, now) {
+			return blocks[:i]
+		}
+		sent += size
 	}
 	return blocks
 }
+
+// uploadOpen reports whether p's upload budget has anything left, without
+// charging it: the check made BEFORE doing the work of building an answer
+// whose size is only known afterwards.
+func (n *Node) uploadOpen(p *peer) bool { return n.chargeUpload(p, 0) }
+
+// Nominal sizes for answers that are served from memory rather than from
+// stored bodies, so they can be charged to the upload budget like bodies are.
+const (
+	headerUploadBytes   = 256  // one header on the wire, roughly
+	cfheaderUploadBytes = 64   // one filter header: a digest
+	cfilterUploadBytes  = 1024 // building one filter reads a block body
+)
 
 func txsBytes(txs []core.Transaction) int {
 	n := 0

@@ -36,19 +36,95 @@ func hashOf(data string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// nodeFor is a real trie node, with the hash it is stored under and its
+// encoding. The store checks that what it returns hashes to its key, so the
+// tests store what the trie stores.
+func nodeFor(label string) (hash string, data []byte) {
+	n := &node{leaf: true, key: trieKeyFor(label), value: hashOf(label)}
+	return n.hash(), n.encode()
+}
+
 func TestDiskStoreRoundTrips(t *testing.T) {
 	s := diskStore(t, 1024)
-	for _, body := range []string{"one", "two", "three"} {
-		h := hashOf(body)
-		if err := s.PutNode(h, []byte(body)); err != nil {
+	for _, label := range []string{"one", "two", "three"} {
+		h, body := nodeFor(label)
+		if err := s.PutNode(h, body); err != nil {
 			t.Fatalf("put: %v", err)
 		}
 		got, ok := s.GetNode(h)
 		if !ok {
-			t.Fatalf("%q went in and did not come back", body)
+			t.Fatalf("%q went in and did not come back", label)
 		}
-		if string(got) != body {
-			t.Fatalf("got %q, want %q", got, body)
+		if string(got) != string(body) {
+			t.Fatalf("got %x, want %x", got, body)
+		}
+	}
+}
+
+// The slot's key says which node was written there, not that the bytes are
+// still that node's. A payload that has rotted into something that decodes must
+// read as a miss: served, it would be a wrong state root that survives restarts.
+func TestDiskStoreTreatsARottedNodeAsAMiss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trie.cache")
+	s, err := OpenDiskNodeStore(path, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &node{left: emptyNodeHash, right: hashBytes([]byte("r"))}
+	h := n.hash()
+	if err := s.PutNode(h, n.encode()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetNode(h); !ok {
+		t.Fatal("the node did not come back before it was damaged")
+	}
+	s.(interface{ Close() error }).Close()
+
+	// Flip one bit inside every populated slot's payload — within the hex of a
+	// child hash, so the bytes still decode as a node.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipped := 0
+	for off := diskHeaderLen; off+diskSlotBytes <= len(raw); off += diskSlotBytes {
+		if raw[off+32] != 0 || raw[off+33] != 0 || raw[off+34] != 0 || raw[off+35] != 0 {
+			raw[off+diskSlotHdr+10] ^= 0x01
+			flipped++
+		}
+	}
+	if flipped != 1 {
+		t.Fatalf("damaged %d slots, want the one that was written", flipped)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenDiskNodeStore(path, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.(interface{ Close() error }).Close()
+	if data, ok := again.GetNode(h); ok {
+		dn, derr := decodeNode(data)
+		t.Fatalf("a damaged node was served (decode err %v, hash matches %v)", derr, derr == nil && dn.hash() == h)
+	}
+}
+
+// A stored node cut short, or with bytes after it, is not a node.
+func TestDecodeNodeRejectsShortAndTrailingBytes(t *testing.T) {
+	leaf := (&node{leaf: true, key: trieKeyFor("k"), value: hashOf("v")}).encode()
+	inner := (&node{left: emptyNodeHash, right: hashOf("r")}).encode()
+	for name, good := range map[string][]byte{"leaf": leaf, "inner": inner} {
+		if _, err := decodeNode(good); err != nil {
+			t.Fatalf("%s: a well-formed node failed to decode: %v", name, err)
+		}
+		for cut := 1; cut < len(good); cut++ {
+			if _, err := decodeNode(good[:cut]); err == nil {
+				t.Fatalf("%s: decoded from only %d of %d bytes", name, cut, len(good))
+			}
+		}
+		if _, err := decodeNode(append(append([]byte(nil), good...), 0)); err == nil {
+			t.Fatalf("%s: decoded with a trailing byte", name)
 		}
 	}
 }
@@ -75,15 +151,16 @@ func TestDiskStoreMissesAreMissesNotErrors(t *testing.T) {
 func TestDiskStoreCollisionEvictsRatherThanConfuses(t *testing.T) {
 	s := diskStore(t, 1) // one slot: every node collides with every other
 
-	a, b := hashOf("alpha"), hashOf("beta")
-	if err := s.PutNode(a, []byte("alpha-data")); err != nil {
+	a, aData := nodeFor("alpha")
+	b, bData := nodeFor("beta")
+	if err := s.PutNode(a, aData); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutNode(b, []byte("beta-data")); err != nil {
+	if err := s.PutNode(b, bData); err != nil {
 		t.Fatal(err)
 	}
 	got, ok := s.GetNode(b)
-	if !ok || string(got) != "beta-data" {
+	if !ok || string(got) != string(bData) {
 		t.Fatalf("the newer node did not win the slot: %q present=%v", got, ok)
 	}
 	// And the evicted one is absent — not silently answered with the new bytes.
@@ -115,8 +192,8 @@ func TestDiskStoreSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := hashOf("persisted")
-	if err := s.PutNode(h, []byte("persisted-data")); err != nil {
+	h, data := nodeFor("persisted")
+	if err := s.PutNode(h, data); err != nil {
 		t.Fatal(err)
 	}
 	s.(interface{ Close() error }).Close()
@@ -127,7 +204,7 @@ func TestDiskStoreSurvivesReopen(t *testing.T) {
 	}
 	defer again.(interface{ Close() error }).Close()
 	got, ok := again.GetNode(h)
-	if !ok || string(got) != "persisted-data" {
+	if !ok || string(got) != string(data) {
 		t.Fatalf("after reopen got %q present=%v, want the node back", got, ok)
 	}
 }
@@ -142,8 +219,8 @@ func TestDiskStoreDiscardsAFileItCannotTrust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := hashOf("old")
-	_ = s.PutNode(h, []byte("old-data"))
+	h, old := nodeFor("old")
+	_ = s.PutNode(h, old)
 	s.(interface{ Close() error }).Close()
 
 	// Reopened at a different slot count: the slot arithmetic has changed, so
@@ -157,9 +234,9 @@ func TestDiskStoreDiscardsAFileItCannotTrust(t *testing.T) {
 		t.Fatal("a node from a differently-sized file was served")
 	}
 	// And the store still works.
-	h2 := hashOf("new")
-	_ = resized.PutNode(h2, []byte("new-data"))
-	if got, ok := resized.GetNode(h2); !ok || string(got) != "new-data" {
+	h2, fresh2 := nodeFor("new")
+	_ = resized.PutNode(h2, fresh2)
+	if got, ok := resized.GetNode(h2); !ok || string(got) != string(fresh2) {
 		t.Fatalf("the re-initialized store does not work: %q present=%v", got, ok)
 	}
 

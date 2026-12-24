@@ -16,6 +16,72 @@ scripts to run one), windowed and scored block download, an adversarial soak,
 the fixes from the ANALYSIS.md review, and what a two-host run and the
 benchmarks found in them.
 
+### Review fixes (whole-tree review, all modules)
+
+Found by a review of the whole tree; each has a regression test
+(`*/review_*_test.go`, `api/explorer_escape_internal_test.go`,
+`e2e/review_e2e_test.go`).
+
+- **explorer: stored XSS through chain-supplied strings.** An address is any
+  string up to 90 bytes until `checkedaddresses` is active; the explorer spliced
+  `short(tx.to)` into `innerHTML` unescaped and built an inline `onclick` from a
+  rich-list address with an `esc()` that left quotes alone. A transaction was
+  enough to run script in the node's own origin, where `/send` lives. Every
+  chain string is now escaped (quotes included), the handler reads a data
+  attribute, and the page is served with a CSP, `nosniff` and `X-Frame-Options`.
+- **api:** invoices follow a reorg (a payment reorged out no longer reads
+  `paid`; one that arrives in a replacement block is no longer missed); a
+  JSON-RPC batch pays each call's REST cost; `/chainstats?window=` is capped
+  (`core.MaxStatsWindow`); `/series?from=` ≥ 2^63 no longer panics; the
+  idempotency replay path no longer races the request that fills it; an SSE
+  cursor ahead of the newest event gets a `gap` and a replay instead of silence.
+- **core (consensus-tightening, no valid block changes):** a coinbase may not
+  pay a reserved state key (name / asset-supply record) and, under
+  `checkedaddresses`, must pay a valid address; non-fungible issuance shape and
+  "no asset operation on a multi-output transaction" are checked in
+  `CheckTxSanity`, not only at application; from `assetsupply`, a mint must name
+  an issuance nonce below its own; `SelfValid` rejects a body that repeats a
+  transaction (merkle mutation), with `core.HasDuplicateTxs` for other callers.
+- **core:** account proofs and snapshots refuse an account whose asset ids are
+  not of the derived shape (the state leaf is not injective over arbitrary
+  ids); a reorg forking below a snapshot's undo history is refused as such
+  (`below_history`) rather than misjudged as an invalid block; a
+  snapshot-seeded node serves no filter headers until it has adopted real ones;
+  a disk-cached trie node that does not hash to its key is a miss; the mempool
+  refuses and reconciles away asset transactions that can never be mined;
+  a refused arrival no longer evicts anything; selection mirrors the recipient
+  holding cap. The LWMA retarget's handling of backdated timestamps is
+  documented as a limitation (DESIGN §21), not changed.
+- **node (p2p):** block-range answers are checked index by index and a peer's
+  download rate is fed only by blocks that were of use, so junk answers no
+  longer win it the tip range forever; gossiped addresses and capability lists
+  are length-bounded; unknown message types share one counter; a merkle-padded
+  block can no longer poison the seen-set or an orphan slot; decoders do not
+  preallocate from a claimed count; `getheaders`, `getblocktxn`, `getcfilters`
+  and `getcfheaders` are charged to the upload budget; the binary frame type
+  must come first and once; compact reconstructions are per peer; public peers
+  may gossip IP literals only; a block batch is cut below the frame limit; a
+  handshake that echoes our own key fails.
+- **node (pool, webhooks, logs):** Stratum jobs recompute the filter
+  commitment (with `filtercommit` active every Stratum-found block was refused
+  and counted as a share); a session that does not read is closed and job
+  pushes fan out concurrently; PPLNS payouts are computed from a fresh total
+  and clamped to the reward; `/submitshare` requires the chain's own difficulty
+  bits and a valid coinbase address; worker names are bounded and restricted;
+  webhooks do not follow redirects; log values cannot forge lines and JSON
+  logs are valid JSON; share accounting is written every minute, not only at a
+  clean shutdown, and state files are written atomically.
+- **cmd / wallet:** `bump`/`cancel` refuse a node's answer that does not hash
+  to the named txid or is unsigned; channel refunds and settlements must be
+  byte-for-byte the ones the channel defines; `channel fund` proves the channel
+  address is unused, and `channel accept -api` proves it is funded; the light
+  client rejects bodies with repeated transactions; `NormalizeAddress`
+  lower-cases hex and spending commands use the result; a partial SPV sync is
+  no longer double-counted and a shorter chain triggers a rescan; a stale local
+  nonce is reconciled against the node's pending view; `htlc`/`vault` validate
+  `-to`; `backup save -add` refuses names `restore` would refuse; SPV state
+  files are written atomically at 0600 and a corrupt one is an error.
+
 ### core
 
 - **The state-trie cache no longer evicts the live trie, so block commits stay
