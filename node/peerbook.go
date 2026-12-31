@@ -84,6 +84,23 @@ func (pb *peerbook) sample(n int) []string {
 	return out
 }
 
+// setSelf replaces the advertised address this book treats as us. NAT mapping
+// and a hidden-service hostname are discovered after the node is constructed,
+// so the address New recorded may not be the one peers should be told.
+func (pb *peerbook) setSelf(addr string) {
+	if addr == "" {
+		return
+	}
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	if pb.self != "" && pb.self != addr {
+		pb.selfAliases[pb.self] = true
+	}
+	pb.self = addr
+	pb.selfAliases[addr] = true
+	delete(pb.known, addr)
+}
+
 // noteSelf records an address that turned out to be this node, so it is never
 // dialed or gossiped again. Called when a handshake reveals our own identity on
 // the other end.

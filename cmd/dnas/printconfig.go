@@ -57,6 +57,11 @@ type effectiveConfig struct {
 	SignalBits   string
 	Stratum      string
 	APIAuth      bool
+	Proxy        string
+	ProxyAll     bool
+	Onion        string
+	UPnP         bool
+	NATPMP       bool
 }
 
 func printEffectiveConfig(c effectiveConfig) {
@@ -92,6 +97,15 @@ func printEffectiveConfig(c effectiveConfig) {
 	row("seeds", list(c.Seeds))
 	row("netkey", netkey)
 	row("maxpeers", c.MaxPeers)
+	if c.Proxy != "" {
+		row("proxy", c.Proxy)
+		row("proxyall", c.ProxyAll)
+	}
+	if c.Onion != "" {
+		row("onion", c.Onion)
+	}
+	row("upnp", c.UPnP)
+	row("natpmp", c.NATPMP)
 	fmt.Println()
 	row("wallet", c.Wallet)
 	row("db", c.DB)

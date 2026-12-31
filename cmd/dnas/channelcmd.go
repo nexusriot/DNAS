@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	"github.com/nexusriot/DNAS/core"
@@ -47,7 +49,53 @@ func runChannel(args []string) {
                 countersign the latest settlement and broadcast it
 
   either:
-    status      -in channel.json [-api URL]`)
+    status      -in channel.json [-api URL]
+
+  bidirectional (-bidirectional, or a version-2 channel file):
+    open        -bidirectional -key W.json -peer-pubkey PK -amount A [-peer-amount B]
+    countersign -bidirectional -in channel-offer.json -key W.json
+    arm         -in channel.json -key W.json -accept channel-accept.json   (opener)
+    arm         -in channel.json -key W.json -ack channel-arm-ack.json     (counterparty)
+    fund        each party funds their own contribution
+    pay         -amount A   move A to the counterparty
+    accept      -update channel-update.json -key W.json
+    commit      -accept channel-update-accept.json -key W.json
+    finish      -revoke channel-revoke.json
+    done        -ack channel-revoke-ack.json
+    close       force-close with the latest settled state
+    watch       punish a stale close and claim delayed outputs`)
+		return
+	}
+	if biCommand(args[0], args[1:]) {
+		args = stripFlag(args, "-bidirectional")
+		switch args[0] {
+		case "open":
+			biOpen(args[1:])
+		case "countersign":
+			biCountersign(args[1:])
+		case "arm":
+			biArm(args[1:])
+		case "fund":
+			biFund(args[1:])
+		case "pay":
+			biPay(args[1:])
+		case "accept":
+			biAcceptUpdate(args[1:])
+		case "commit":
+			biCommit(args[1:])
+		case "finish":
+			biFinish(args[1:])
+		case "done":
+			biDone(args[1:])
+		case "close":
+			biClose(args[1:])
+		case "watch":
+			biWatch(args[1:])
+		case "status":
+			biStatus(args[1:])
+		default:
+			fmt.Println("unknown bidirectional channel command:", args[0])
+		}
 		return
 	}
 	switch args[0] {
@@ -69,10 +117,63 @@ func runChannel(args []string) {
 		channelRefund(args[1:])
 	case "status":
 		channelStatus(args[1:])
+	case "commit", "finish", "done", "watch":
+		fmt.Println(args[0], "is a bidirectional-channel command; pass -bidirectional or a bidirectional channel file")
 	default:
 		fmt.Println("unknown channel command:", args[0],
 			"(open | countersign | arm | fund | pay | accept | close | refund | status)")
 	}
+}
+
+func biCommand(cmd string, args []string) bool {
+	switch cmd {
+	case "commit", "finish", "done", "watch":
+		return true
+	}
+	for _, a := range args {
+		if a == "-bidirectional" {
+			return true
+		}
+	}
+	path := flagValue(args, "-in")
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var probe struct {
+		Version int    `json:"version"`
+		Mode    string `json:"mode"`
+	}
+	if json.Unmarshal(data, &probe) != nil {
+		return false
+	}
+	return probe.Version == biChannelVersion || probe.Mode == "bidirectional"
+}
+
+func stripFlag(args []string, name string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == name {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func flagValue(args []string, name string) string {
+	for i, a := range args {
+		if a == name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if len(a) > len(name)+1 && a[:len(name)+1] == name+"=" {
+			return a[len(name)+1:]
+		}
+	}
+	return ""
 }
 
 // loadChannelKey opens a key file and the channel it is meant to operate.

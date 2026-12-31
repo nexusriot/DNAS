@@ -152,6 +152,9 @@ arm64 hosts resolve the same pin.
 | `TestScriptSpendEndToEnd` | a hashlock, 2-of-2 multisig or timelock script spendable with the wrong witness, or unspendable with the right one; a timelock mined early |
 | `TestChannelCloseEndToEnd` | funding a channel before its refund is armed, a stale settlement accepted, the close paying the wrong split, or a channel closed twice |
 | `TestChannelRefundAfterExpiry` | a funder taking the capacity back before the expiry, or being unable to after it |
+| `TestBiChannelCloseAndClaim` | a bidirectional close paying the remote party the wrong amount, or the delayed output never becoming claimable |
+| `TestBiChannelPunishesARevokedClose` | a revoked close that is not punished, or a punishment that does not take the delayed output |
+| `TestBiChannelFundRefusedUntilArmed` | funding a bidirectional channel before each party holds their signed close |
 
 ## Adding a test
 

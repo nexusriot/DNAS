@@ -79,12 +79,24 @@ type Config struct {
 	ListenAddr    string   // TCP address to listen on
 	AdvertiseAddr string   // address peers should dial us at (defaults to ListenAddr)
 	Peers         []string // seed peer addresses to dial
-	NetKey        string   // pre-shared network key (defaults to DefaultNetKey)
-	MaxPeers      int      // outbound dial cap (defaults to DefaultMaxPeers)
-	Mine          bool     // whether to run the miner
-	StateDir      string   // directory for persisted peer/ban/mempool state ("" = in-memory only)
-	Regtest       bool     // regtest mode: enable on-demand block generation (POST /generate)
-	Dandelion     bool     // relay new transactions via Dandelion++ stem/fluff (origin privacy)
+
+	// Proxy is a socks5:// URL. .onion peers are always dialed through it;
+	// clearnet peers go through it only when ProxyAll is set.
+	Proxy    string
+	ProxyAll bool
+	// OnionFile is a Tor HiddenServiceDir/hostname file. The address in it is
+	// advertised so peers with a proxy can dial this node over Tor.
+	OnionFile string
+	OnionAddr string // filled from OnionFile at Start; host:port
+	// UPnP / NATPMP ask the local gateway to forward the listen port.
+	UPnP      bool
+	NATPMP    bool
+	NetKey    string // pre-shared network key (defaults to DefaultNetKey)
+	MaxPeers  int    // outbound dial cap (defaults to DefaultMaxPeers)
+	Mine      bool   // whether to run the miner
+	StateDir  string // directory for persisted peer/ban/mempool state ("" = in-memory only)
+	Regtest   bool   // regtest mode: enable on-demand block generation (POST /generate)
+	Dandelion bool   // relay new transactions via Dandelion++ stem/fluff (origin privacy)
 
 	// DNSSeeds are hostnames whose A/AAAA records list nodes to bootstrap from,
 	// consulted only when this node is short of addresses of its own (see
@@ -262,11 +274,16 @@ type Node struct {
 	// ("<pubkey>@host:port" in Config.Peers; see pin.go).
 	pinMu sync.RWMutex
 	pins  map[string]string
+
+	proxy              *Proxy
+	advertiseDefaulted bool
+	nat                natState
 }
 
 // New constructs a Node. The wallet enables mining and API-side signing; if it
 // is nil an ephemeral key is generated to serve as the node's network identity.
 func New(cfg Config, chain *core.Blockchain, mp *core.Mempool, w *wallet.Wallet) *Node {
+	advertiseDefaulted := cfg.AdvertiseAddr == ""
 	if cfg.AdvertiseAddr == "" {
 		cfg.AdvertiseAddr = cfg.ListenAddr
 	}
@@ -330,7 +347,16 @@ func New(cfg Config, chain *core.Blockchain, mp *core.Mempool, w *wallet.Wallet)
 	// A bounded dial: net.Dial has no deadline of its own, so an address that
 	// black-holes SYNs used to hold a dial loop (and its outbound slot) for as
 	// long as the OS cared to retry.
-	n.dialFn = func(addr string) (net.Conn, error) { return net.DialTimeout("tcp", addr, dialTimeout) }
+	if cfg.Proxy != "" {
+		p, err := ParseProxy(cfg.Proxy)
+		if err != nil {
+			Warnf("proxy ignored", "err", err)
+		} else {
+			n.proxy = p
+		}
+	}
+	n.advertiseDefaulted = advertiseDefaulted
+	n.dialFn = n.defaultDial
 	n.dialBase = dialRetryInterval
 	n.webhooks = newWebhookSender(cfg.Webhooks, n.quit,
 		core.NetworkName, func() uint64 { return n.chain.Height() }).withSecret(cfg.WebhookSecret)
@@ -369,6 +395,7 @@ func (n *Node) Shutdown() {
 	}
 	n.lnMu.Unlock()
 	n.dand.stopAll() // cancel any pending Dandelion++ embargo timers
+	n.teardownNAT()
 	if n.stratum != nil {
 		n.stratum.Stop() // close miner sessions before the state below is written
 	}
@@ -388,6 +415,7 @@ func (n *Node) Shutdown() {
 // if enabled.
 func (n *Node) Start() {
 	n.loadState() // restore persisted peers/bans/mempool before dialing
+	n.setupReachability()
 	go n.listen()
 	for _, raw := range n.cfg.Peers {
 		a, pinned, err := ParsePeerAddr(raw)

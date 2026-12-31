@@ -1501,6 +1501,18 @@ eclipse, so configure more than one.
 
 `node/` implements an authenticated, encrypted, identified peer-to-peer network.
 
+**Reachability (`node/nat.go`, `node/socks5.go`).** A node behind NAT can
+listen, but nobody can dial the address it hears on. `-upnp` and `-natpmp`
+ask the gateway to forward the P2P port and, if `-advertise` was left at its
+default, publish the mapped address. Mapping is best-effort: a gateway that
+refuses is logged and the node continues. A node that runs a Tor hidden
+service points `-onion` at Tor's hostname file; the `.onion` address is
+gossiped beside the clearnet one. Outbound dials of an `.onion` address go
+through `-proxy` (SOCKS5, so the name is resolved by the proxy, not here).
+`-proxyall` sends every dial through the proxy. Public peers may gossip
+`.onion` names: a hidden-service name cannot be resolved onto this node's
+LAN, which is the reason other DNS names from the internet are refused.
+
 **Secure transport (`secureConn`, `secureHandshake`) — permissionless by
 default.** Every connection begins with an X25519 ECDH key exchange; traffic is
 then AES-256-GCM encrypted and length-framed, with the **peer wire format**
@@ -1910,6 +1922,9 @@ next one once the OS recycled its port.
 - **Peer discovery.** Nodes gossip the addresses they know (`getpeers`/`peers`),
   so a node seeded with a single peer discovers the rest and dials them, up to
   `-maxpeers`. Self-dials and duplicates are avoided.
+- **Tor and NAT.** `-proxy` dials through SOCKS5; `.onion` peers always use
+  it. `-onion` advertises a hidden service. `-upnp` and `-natpmp` ask the
+  gateway to forward the P2P port. Public peers may gossip `.onion` names.
 - **A mempool slot costs real balance.** Admission requires that a transaction
   could plausibly be mined: per sender, the pool holds a contiguous run of nonces
   starting at that sender's confirmed nonce, whose total the sender can actually
@@ -2955,6 +2970,15 @@ dnas channel fund -in channel.json -key alice.json
 dnas channel pay  -in channel.json -key alice.json -add 0.5      # repeat, off chain
 dnas channel accept -in bob-channel.json -settlement settlement.json
 dnas channel close  -in bob-channel.json -key bob.json           # the only on-chain tx
+
+# bidirectional: either party can be paid, so an old state is punishable.
+# Each party holds the other's signature on THEIR close; funding is refused
+# until that signature is on disk. `channel watch` claims a delayed output
+# and punishes a revoked close.
+dnas channel open -bidirectional -key alice.json -peer-pubkey BOB_PUB -amount 5 -peer-amount 5
+dnas channel countersign -bidirectional -in channel-offer.json -key bob.json
+dnas channel arm -in channel.json -key alice.json -accept channel-accept.json
+dnas channel arm -in bob-channel.json -key bob.json -ack channel-arm-ack.json
 
 # spending conditions, as scripts rather than hard-coded shapes
 dnas script new -type timelock -api localhost:8080 -pubkey PUB -height 1000 -o tl.json
@@ -4019,11 +4043,15 @@ The same limits in brief, one line of reasoning each; the sections above go deep
   keeps its own verified prefix (which `dnas spv` now does) still saves the
   transfer.
 
-- A payment channel is unidirectional: the balance only moves from funder to
-  receiver. A bidirectional one needs revocation and penalty transactions so that
-  publishing an old state is punishable, which is most of Lightning's complexity.
-  The receiver must also close before the refund's expiry, or the funder can take
-  the capacity back.
+- A unidirectional channel moves the balance only from funder to receiver.
+  A bidirectional one (`dnas channel -bidirectional`) lets either party pay,
+  with revocation and a penalty: each state has two closes, the closer's
+  balance is delayed in an HTLC, and publishing a revoked close lets the
+  other party take that HTLC. The delay is an absolute height, so a long-lived
+  channel must refresh and both parties must watch the chain; there is no
+  routing, no HTLC hop, and no watchtower. The unidirectional receiver must
+  also close before the refund's expiry, or the funder can take the capacity
+  back.
 - An asset's issuer can mint and burn once `assetops` activates, so a holder is
   trusting them not to dilute. There is no freeze authority and no way to renounce
   minting — both need per-asset state the state root does not commit yet.

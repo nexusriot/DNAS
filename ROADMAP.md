@@ -367,10 +367,15 @@ sections matter most for "toy → real".
   as Prometheus series — the data is in `node`, the API exposes per-peer
   counters through `/peers` today; and a node-side `sendheaders` request (the
   node prefers compact relay and only honours it).
-- **`[M]` Authenticated / Tor-friendly transport.** *Peer-key pinning is done*
-  (`<pubkey>@host:port` in `-peers`, for nodes and light clients). The rest — an
-  onion transport and NAT traversal — would widen reach without giving up the
-  permissionless default; an unpinned handshake is still anonymous (§21).
+- ~~**`[M]` Authenticated / Tor-friendly transport.**~~ **Done.** Peer-key
+  pinning (`<pubkey>@host:port` in `-peers`, for nodes and light clients) was
+  already in place. A node can now dial through a SOCKS5 proxy (`-proxy`,
+  `-proxyall`), advertise a Tor hidden service (`-onion`), and ask the local
+  gateway to forward its P2P port (`-upnp`, `-natpmp`). `.onion` peers always
+  use the proxy, and public peers may gossip `.onion` names because those
+  names cannot be resolved onto the dialing node's LAN. An unpinned handshake
+  is still anonymous (§21). Mapping is best-effort: a gateway that refuses is
+  logged and the node keeps running.
 - ~~**`[M]` Network-adjusted time.**~~ **Done.** Timestamp validation read the
   local clock, which made one machine's wrong clock that machine's consensus
   problem: an hour behind and it rejects every block the network produces; an
@@ -612,26 +617,27 @@ sections matter most for "toy → real".
   hour is told about the payment when it comes back. That makes delivery
   at-least-once, which is why every notification carries the invoice reference to
   deduplicate on.
-- **`[M]` Bidirectional payment channels.** *Unidirectional ones are done.*
-  `dnas channel` ([cmd/dnas/channel.go](cmd/dnas/channel.go)) settles a stream of
-  payments with ONE transaction on the chain: two parties lock funds in a 2-of-2,
-  pass signed-but-unbroadcast settlements between themselves for as long as they
-  like, and publish only the last. It is a protocol over primitives that already
-  existed — a multisig address, `LockUntil`, multi-output transfers, and the
-  partial-signature envelope — and needs no consensus change at all.
+- ~~**`[M]` Bidirectional payment channels.**~~ **Done.** Unidirectional
+  channels (`dnas channel`, [cmd/dnas/channel.go](cmd/dnas/channel.go)) settle a
+  stream of payments with ONE transaction on the chain: two parties lock funds
+  in a 2-of-2, pass signed-but-unbroadcast settlements between themselves, and
+  publish only the last. Every transaction that can spend the channel uses the
+  SAME nonce, so at most one can confirm. Because that balance only moves one
+  way, the newest settlement is also the one that pays the receiver most, and
+  `channel fund` refuses to broadcast until the funder holds a refund the
+  RECEIVER has countersigned.
 
-  Two properties carry it, and both fall out of the account model. Every
-  transaction that can spend the channel uses the SAME nonce, and an account's
-  nonce advances once, so of all the alternatives that exist at most one can ever
-  confirm — an old settlement is not a second payment, it is a dead one. And
-  because the balance only moves one way, the newest settlement is also the one
-  that pays the receiver most, and only the receiver can complete it; a
-  bidirectional channel would need revocation and penalty transactions, which is
-  most of Lightning's complexity and the reason this stops here.
-
-  The one rule that cannot be relaxed is an ordering one: `channel fund` refuses
-  to broadcast until the funder holds a refund the RECEIVER has countersigned,
-  because without it a receiver who vanishes keeps the capacity forever.
+  Bidirectional channels (`dnas channel -bidirectional`,
+  [cmd/dnas/channelbi.go](cmd/dnas/channelbi.go)) let either party pay. An old
+  state can then pay its holder more than the current one, so each state has
+  two closes: the closer's balance is delayed in an HTLC, the other party is
+  paid immediately, and moving to the next state reveals the closer's
+  revocation preimage so a published stale close can be swept. Each party holds
+  the counterparty's signature on their own close and adds their own only when
+  they broadcast. The delay is an absolute HTLC timeout, so a long-lived
+  channel must refresh and both parties must watch. No consensus change:
+  HTLCs, 2-of-2 and multi-output transfers already exist. There is still no
+  routing and no watchtower.
 
 - **`[M]` PSBT-style partial signatures as a FORMAT.** `dnas multisig` and
   `dnas sponsor` pass a transaction between signers as a JSON envelope carrying

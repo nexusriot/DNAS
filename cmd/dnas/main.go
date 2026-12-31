@@ -183,6 +183,11 @@ Node flags:
   -tls-key FILE   private key for -tls-cert
   -plaintext-wallet  allow creating the wallet / node key UNENCRYPTED when no
                   passphrase is available (also DNAS_WALLET_PLAINTEXT=1)
+  -proxy URL      SOCKS5 proxy (socks5://127.0.0.1:9050 for Tor); .onion peers always use it
+  -proxyall       send every outbound dial through -proxy, not only .onion
+  -onion FILE     Tor hidden-service hostname file to advertise
+  -upnp           ask the gateway via UPnP to forward the P2P port
+  -natpmp         ask the gateway via NAT-PMP to forward the P2P port
   -peers LIST     comma-separated seed peer addresses
   -dnsseeds LIST  DNS seed hostnames to bootstrap from when short of peers
   -wallet FILE    wallet key file, created if missing (default "wallet.json")
@@ -608,8 +613,21 @@ func runNode(args []string) {
 	deployments := fs.String("deployments", cfg.str("deployments", ""), "BIP9 miner votes as comma-separated name:bit:start:timeout:window:threshold")
 	signalBits := fs.String("signalbits", cfg.str("signalbits", ""), "version bits this node's miner signals, comma-separated (e.g. 0,2)")
 	stratumAddr := fs.String("stratum", cfg.str("stratum", ""), "listen for pool miners on this address (e.g. :3333); empty disables it")
+	proxyURL := fs.String("proxy", cfg.str("proxy", ""), "SOCKS5 proxy for outbound peer dials (socks5://127.0.0.1:9050 for Tor); .onion peers always use it")
+	proxyAll := fs.Bool("proxyall", cfg.boolean("proxyall", false), "send every outbound peer dial through -proxy, not only .onion addresses")
+	onionFile := fs.String("onion", cfg.str("onion", ""), "Tor hidden-service hostname file (HiddenServiceDir/hostname); advertised so peers with a proxy can dial this node")
+	upnp := fs.Bool("upnp", cfg.boolean("upnp", false), "ask the local gateway via UPnP to forward the P2P port")
+	natpmp := fs.Bool("natpmp", cfg.boolean("natpmp", false), "ask the local gateway via NAT-PMP to forward the P2P port")
 	_ = fs.Parse(args)
 	plaintextKeysFlag = plaintextKeysFlag || *plaintextWallet
+	if *proxyURL != "" {
+		if _, err := node.ParseProxy(*proxyURL); err != nil {
+			log.Fatalf("proxy: %v", err)
+		}
+	}
+	if *proxyAll && *proxyURL == "" {
+		log.Fatal("-proxyall needs -proxy")
+	}
 
 	// Refuse an API that anyone on the network could spend from, before any
 	// state is created: a node that would serve its wallet to the LAN must not
@@ -745,6 +763,8 @@ func runNode(args []string) {
 			Deployments: parsePeers(*deployments), SignalBits: *signalBits,
 			Stratum: *stratumAddr,
 			APIAuth: os.Getenv("DNAS_API_TOKEN") != "",
+			Proxy:   *proxyURL, ProxyAll: *proxyAll, Onion: *onionFile,
+			UPnP: *upnp, NATPMP: *natpmp,
 		})
 		return
 	}
@@ -849,7 +869,17 @@ func runNode(args []string) {
 		// chain to exist within a few seconds.
 		EmptyBlockInterval: time.Duration(*emptyInterval) * time.Second,
 		AuditEvery:         uint64(max(0, *audit)),
+		Proxy:              *proxyURL,
+		ProxyAll:           *proxyAll,
+		OnionFile:          *onionFile,
+		UPnP:               *upnp,
+		NATPMP:             *natpmp,
 	}, chain, mp, w)
+	if *proxyURL != "" {
+		if err := node.SetDialProxy(*proxyURL, *proxyAll); err != nil {
+			log.Fatalf("proxy: %v", err)
+		}
+	}
 	if *audit > 0 {
 		log.Printf("ledger self-audit enabled: every %d blocks (GET /audit to run one now)", *audit)
 	}

@@ -62,6 +62,7 @@ dnas name resolve|list|register|renew|transfer|release                     names
 dnas tx inspect|verify -in FILE | -hash HASH                               decode and check a transaction
 dnas tx export -address A [-o F] [-format csv|json]                        an address's history, for a spreadsheet or an accountant
 dnas channel open|countersign|arm|fund|pay|accept|close|refund|status       unidirectional payment channels (off-chain payments)
+dnas channel … -bidirectional                                              channels either party can pay, with revocation
 dnas wallet sign|verify                                                    prove control of an address, off-chain
 dnas wallet passphrase [-remove]                                           re-encrypt a key file under a new passphrase
 dnas backup save|list|restore|verify                                       encrypt the files a re-sync cannot replace

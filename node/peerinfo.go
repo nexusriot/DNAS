@@ -201,7 +201,7 @@ func (n *Node) AddPeer(addr string) error {
 		return errors.New("no address given")
 	}
 	n.setPin(addr, pinned)
-	if addr == n.cfg.AdvertiseAddr {
+	if n.isAdvertised(addr) {
 		return errors.New("that is this node's own address")
 	}
 	if n.connectedTo(addr) {

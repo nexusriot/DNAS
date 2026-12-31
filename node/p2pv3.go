@@ -159,16 +159,17 @@ const (
 // not buy a reply the size of everything this node has ever heard of.
 func (n *Node) onGetPeers(p *peer) {
 	if !p.atLeast(protoV3) {
-		p.send(Message{Type: MsgPeers, Peers: append(n.book.sample(maxGossipPeers-1), n.cfg.AdvertiseAddr)})
+		peers := append(n.book.sample(maxGossipPeers-1), n.advertisedAddrs()...)
+		p.send(Message{Type: MsgPeers, Peers: peers})
 		return
 	}
 	now := time.Now()
 	out := make([]PeerAddr, 0, maxGossipPeers)
-	if n.cfg.AdvertiseAddr != "" {
-		out = append(out, PeerAddr{Addr: n.cfg.AdvertiseAddr, Time: now.Unix(), Caps: n.caps()})
+	for _, addr := range n.advertisedAddrs() {
+		out = append(out, PeerAddr{Addr: addr, Time: now.Unix(), Caps: n.caps()})
 	}
 	for _, e := range n.addrs.gossipSample(maxGossipPeers - 1) {
-		if e.Addr == n.cfg.AdvertiseAddr || n.book.isSelf(e.Addr) {
+		if n.isAdvertised(e.Addr) || n.book.isSelf(e.Addr) {
 			continue
 		}
 		t := e.lastKnownGood()
@@ -207,7 +208,7 @@ func (n *Node) onPeers(p *peer, m Message) {
 	}
 	now := time.Now()
 	for _, a := range m.Addrs {
-		if a.Addr == "" || a.Addr == n.cfg.AdvertiseAddr || !acceptablePeerAddr(a.Addr, p.ip) {
+		if a.Addr == "" || n.isAdvertised(a.Addr) || !acceptablePeerAddr(a.Addr, p.ip) {
 			continue
 		}
 		seen := time.Unix(a.Time, 0)

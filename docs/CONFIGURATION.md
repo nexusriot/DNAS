@@ -68,6 +68,11 @@ Flags that take a list take it comma-separated.
 | `-regtest` | off | shorthand for `-network regtest`, with on-demand blocks via `POST /generate` |
 | `-listen` | `:3000` | P2P listen address |
 | `-advertise` | `-listen` | the address peers should dial this node at |
+| `-proxy` | none | SOCKS5 proxy for outbound dials (`socks5://127.0.0.1:9050` for Tor). `.onion` peers always use it; other dials use it only with `-proxyall` |
+| `-proxyall` | off | send every outbound dial through `-proxy`, not only `.onion` addresses |
+| `-onion` | none | Tor hidden-service hostname file (`HiddenServiceDir/hostname`); the `.onion` address is advertised so peers with a proxy can dial this node |
+| `-upnp` | off | ask the local gateway via UPnP to forward the P2P port, and advertise the mapped address if `-advertise` was not set |
+| `-natpmp` | off | ask the local gateway via NAT-PMP to forward the P2P port, with the same advertise rule |
 | `-peers` | none | peers to dial; `<pubkey>@host:port` pins the node identity the peer must prove |
 | `-dnsseeds` | none | DNS seed host names to bootstrap from when short of peers |
 | `-seeds` | the network's list | static `host:port` seeds to fall back on when short of addresses; the built-in list applies only with no `-peers`/`-dnsseeds` |
@@ -231,7 +236,9 @@ dnas> help | quit
 ## Clients
 
 The CLI commands that talk to a node take `-api host:port` (default
-`localhost:8080`) and send `DNAS_API_TOKEN` when it is set. The standalone
+`localhost:8080`) and send `DNAS_API_TOKEN` when it is set. `dnas spv` and
+`dnas fastsync` also take `-proxy` / `-proxyall`, the same SOCKS5 settings a
+node uses, so a light client can dial `.onion` peers. The standalone
 clients take the same settings:
 
 ```sh

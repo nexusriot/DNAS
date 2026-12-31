@@ -580,6 +580,11 @@ func acceptablePeerAddr(addr, fromIP string) bool {
 		if name == "localhost" || strings.HasSuffix(name, ".localhost") {
 			return from == scopeLoopback
 		}
+		// A hidden-service name cannot be resolved onto this node's LAN, so
+		// the SSRF rule that refuses names from the internet does not apply.
+		if IsOnionHost(name) {
+			return true
+		}
 		return from < scopePublic
 	}
 	s := ipScope(ip)

@@ -511,7 +511,7 @@ func (n *Node) fillOutbound() {
 	for _, addr := range n.addrs.Select(want, func(addr string) bool {
 		// Never dial ourselves, anything already connected, or an address the
 		// peerbook has learned is another spelling of us.
-		return addr == n.cfg.AdvertiseAddr || n.book.isSelf(addr) || n.connectedTo(addr)
+		return n.isAdvertised(addr) || n.book.isSelf(addr) || n.connectedTo(addr)
 	}) {
 		// Select already reserved the slot, so go straight to the dial loop; a
 		// peerbook refusal hands the reservation back.

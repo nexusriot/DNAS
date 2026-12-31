@@ -44,10 +44,19 @@ func runSPV(args []string) {
 	cache := fs.String("cache", "spvheaders.json", "verified-header cache file (empty disables it and refetches every time)")
 	peers := fs.String("peers", "", "comma-separated peer addresses ([<pubkey>@]host:port); each is asked where its chain leaves the API node's, a heavier branch is refused, and two or more must agree on filter headers before a non-match counts as absence")
 	netkey := fs.String("netkey", "", "pre-shared key for -peers (empty = the network default, which is open on mainnet)")
+	proxyURL := fs.String("proxy", "", "SOCKS5 proxy for -peers dials (socks5://127.0.0.1:9050 for Tor)")
+	proxyAll := fs.Bool("proxyall", false, "send every -peers dial through -proxy, not only .onion addresses")
 	_ = fs.Parse(args)
 	spvCachePath = *cache
 	spvPeers = parsePeers(*peers)
 	spvNetKey = *netkey
+	if *proxyURL != "" {
+		if err := node.SetDialProxy(*proxyURL, *proxyAll); err != nil {
+			fmt.Println("proxy:", err)
+			exitCode(2)
+			return
+		}
+	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "cache" {
 			spvCacheExplicit = true

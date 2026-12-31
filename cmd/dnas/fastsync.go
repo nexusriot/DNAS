@@ -32,7 +32,16 @@ func runFastSync(args []string) {
 	peers := fs.String("peers", "", "comma-separated peer addresses ([<pubkey>@]host:port to pin an identity); each must report the same filter-header chain as the API node before it is installed")
 	netkey := fs.String("netkey", "", "pre-shared key for -peers (empty = the network default, which is open on mainnet)")
 	dbPath := fs.String("db", "", "write the fast-synced chain to this block store (must not already hold a chain); open it with `dnas node -db PATH`")
+	proxyURL := fs.String("proxy", "", "SOCKS5 proxy for -peers dials (socks5://127.0.0.1:9050 for Tor)")
+	proxyAll := fs.Bool("proxyall", false, "send every -peers dial through -proxy, not only .onion addresses")
 	_ = fs.Parse(args)
+	if *proxyURL != "" {
+		if err := node.SetDialProxy(*proxyURL, *proxyAll); err != nil {
+			fmt.Println("proxy:", err)
+			exitCode(2)
+			return
+		}
+	}
 	base := ensureHTTP(*api)
 	// The genesis hash this verifies against is network-bound, so adopt the node's.
 	adoptNetwork(base)

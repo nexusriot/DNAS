@@ -16,6 +16,22 @@ scripts to run one), windowed and scored block download, an adversarial soak,
 the fixes from the ANALYSIS.md review, and what a two-host run and the
 benchmarks found in them.
 
+### Networking and channels
+
+- **Tor and NAT traversal.** A node can dial through a SOCKS5 proxy
+  (`-proxy`, `-proxyall`), advertise a hidden service from Tor's hostname
+  file (`-onion`), and ask the local gateway to forward its P2P port
+  (`-upnp`, `-natpmp`). `.onion` peers always use the proxy. Public peers
+  may gossip `.onion` addresses; other DNS names from the internet are
+  still refused. `dnas spv` and `dnas fastsync` take the same `-proxy`
+  flags. Mapping is best-effort.
+- **Bidirectional payment channels.** `dnas channel -bidirectional` lets
+  either party pay. Each state has two closes: the closer's balance is
+  delayed in an HTLC the other party can take with a revocation preimage,
+  and the remote party is paid immediately. `channel watch` claims a
+  delayed output and punishes a revoked close. Unidirectional channels
+  are unchanged.
+
 ### Review fixes (whole-tree review, all modules)
 
 Found by a review of the whole tree; each has a regression test

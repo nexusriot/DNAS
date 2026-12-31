@@ -43,7 +43,8 @@ import (
 // pays the receiver most — and only the receiver can complete it, because it
 // still needs their signature. A rational receiver publishes the latest one
 // because publishing an older one costs them money. The sender cannot publish
-// any of them at all.
+// any of them at all. Bidirectional channels, where either party can be paid
+// and an old state therefore has to be punishable, are in channelbi.go.
 //
 // THE ORDER THAT MATTERS. The refund is what stops the receiver from simply
 // vanishing with the funder's money locked in a 2-of-2 forever, and it is only

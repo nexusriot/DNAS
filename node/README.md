@@ -117,6 +117,13 @@ Module `github.com/nexusriot/DNAS/node` — the peer-to-peer daemon.
   dropped. Pins come from `-peers` or `AddPeer` (`/addpeer`), never from gossip,
   and a pinned address is never gossiped with its pin. The node logs its own
   identity at startup in pin form, and the API reports it in `/info`.
+- `socks5.go`, `onion.go`, `dial.go` — outbound dials, including `.onion`
+  addresses through a SOCKS5 proxy (`Config.Proxy`; `ProxyAll` sends every
+  dial through it). `SetDialProxy` is the process-wide setting the light
+  client uses.
+- `nat.go`, `upnp.go`, `natpmp.go` — hidden-service advertisement from a
+  Tor hostname file, and best-effort UPnP / NAT-PMP port mapping. A failed
+  mapping is logged; the node keeps running.
 - `lightclient.go` — the peer-protocol light client: `dialLight` (handshake,
   identity, optional pin, version), `FetchCFHeaders` / `CompareCFHeaderChains`
   for filter headers, and `FetchHeadersAfter`, which sends a locator and returns

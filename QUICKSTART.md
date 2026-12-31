@@ -56,7 +56,8 @@ documents and some code comments cite them.)
 [8d12. Spending from a multisig](#8d12-spending-from-a-multisig-account) ·
 [8d13. Escrow](#8d13-escrow-a-2-of-3-with-names-on-the-members) ·
 [8e. Atomic swaps (HTLCs)](#8e-hash-time-locked-contracts-atomic-swaps) ·
-[8e2. Payment channels](#8e2-payment-channels-many-payments-one-transaction)
+[8e2. Payment channels](#8e2-payment-channels-many-payments-one-transaction) ·
+[8e3. Bidirectional channels](#8e3-bidirectional-channels)
 
 **Getting paid, and proving things**
 [8d14. Timestamping a file](#8d14-timestamping-a-file-on-the-chain-anchoring) ·
@@ -546,6 +547,23 @@ dnas peers add 3f2a…c901@seed.example:3000          # or POST /addpeer
 A pin that no longer matches (the operator rotated the key) is logged as
 `peer rejected … identity does not match the pinned key` and retried with a
 growing backoff, not every few seconds.
+
+**Tor and NAT.** A node behind a home router can ask the gateway to forward
+its P2P port (`-upnp` or `-natpmp`); if you did not set `-advertise`, a
+successful mapping becomes the address peers are told to dial. A node that
+runs a Tor hidden service points `-onion` at Tor's `hostname` file. Dialling
+an `.onion` peer needs `-proxy socks5://127.0.0.1:9050`; `-proxyall` sends
+clearnet dials through the same proxy. Public peers may gossip `.onion`
+addresses — a hidden-service name cannot be resolved onto this node's LAN —
+and still may not gossip DNS names.
+
+```sh
+dnas node -listen 127.0.0.1:3000 -onion /var/lib/tor/dnas/hostname \
+    -proxy socks5://127.0.0.1:9050
+dnas node -listen :3000 -upnp -natpmp
+dnas spv -api localhost:8080 -peers abc...onion:3000 \
+    -proxy socks5://127.0.0.1:9050 sync
+```
 
 ## 8c. Ops: config file, metrics, clean shutdown
 
@@ -1414,8 +1432,8 @@ submit: 400 Bad Request: nonce 0 already used (account is at 1)
 The same rule is why Alice cannot claw the payment back with the refund once Bob
 has closed. And because the balance only moves one way, the newest settlement is
 also the one paying Bob most, and only Bob can complete it — so no revocation or
-penalty machinery is needed. That is exactly what a *bidirectional* channel would
-need, and the reason this stops here.
+penalty machinery is needed. A channel that can pay either way is
+[§8e3](#8e3-bidirectional-channels).
 
 **If Bob vanishes**, Alice waits out the expiry and takes it back:
 
@@ -1425,6 +1443,57 @@ dnas channel refund -in channel.json -key alice.json
 ```
 
 Bob must close before that height. `channel status` warns him as it approaches.
+
+## 8e3. Bidirectional channels
+
+Once either party can be paid, an old state can pay its holder *more* than the
+current one. The channel therefore uses two closes per state. The party who
+broadcasts pays the other immediately and puts their own balance in an HTLC
+they reclaim after a delay; the other party can take that HTLC at once by
+revealing the closer's revocation preimage for that state. Moving to the next
+state reveals the previous preimage. `multioutput` must be active, as for the
+unidirectional channel.
+
+Each party holds the *other* party's signature on their own close, and adds
+their own only when they broadcast. Funding is refused until that signature is
+on disk.
+
+```sh
+BOBPUB=$(dnas wallet pubkey -o bob.json)
+dnas channel open -bidirectional -api localhost:8080 -key alice.json \
+    -peer-pubkey $BOBPUB -amount 5 -peer-amount 5 -delay 20 \
+    -o alice-bi.json -offer-out bi-offer.json
+dnas channel countersign -bidirectional -in bi-offer.json -key bob.json \
+    -o bi-accept.json -channel-out bob-bi.json
+dnas channel arm -in alice-bi.json -key alice.json -accept bi-accept.json
+dnas channel arm -in bob-bi.json -key bob.json -ack channel-arm-ack.json
+dnas channel fund -in alice-bi.json -key alice.json
+dnas channel fund -in bob-bi.json -key bob.json
+```
+
+Then either party can pay, and the revoke handshake has to finish before the
+new state is the one both sides can punish:
+
+```sh
+dnas channel pay    -in alice-bi.json -key alice.json -amount 1 -o upd.json
+dnas channel accept -in bob-bi.json -key bob.json -update upd.json -o upd-acc.json
+dnas channel commit -in alice-bi.json -key alice.json -accept upd-acc.json -o rev.json
+dnas channel finish -in bob-bi.json -revoke rev.json -o ack.json
+dnas channel done   -in alice-bi.json -ack ack.json
+```
+
+Either party force-closes with the latest settled state. The closer's output
+unlocks after `-delay` blocks; `channel watch` claims it, and also sweeps a
+revoked close if the other party published one. The delay is an absolute
+height chosen when the state was signed, so a channel that stays open past
+that height must `channel pay -refresh` or a later force-close can be refunded
+immediately.
+
+```sh
+dnas channel close  -in alice-bi.json -key alice.json
+dnas channel watch  -in alice-bi.json -key alice.json
+dnas channel watch  -in bob-bi.json   -key bob.json -once
+```
 
 ## 8f. Lock down the API
 

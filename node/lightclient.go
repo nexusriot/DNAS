@@ -50,7 +50,7 @@ func dialLight(addr string, psk []byte, caps []string) (*lightSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.DialTimeout("tcp", hostport, handshakeTimeout)
+	conn, err := DialTimeout(hostport, handshakeTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("%s: dial: %w", hostport, err)
 	}
