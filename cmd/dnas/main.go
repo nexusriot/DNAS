@@ -91,6 +91,12 @@ func main() {
 		runName(os.Args[2:])
 	case "script":
 		runScript(os.Args[2:])
+	case "stealth":
+		runStealth(args[1:])
+	case "confidential":
+		runConfidential(args[1:])
+	case "frost":
+		runFrost(args[1:])
 	case "doctor":
 		runDoctor(args[1:])
 	case "health":
@@ -152,6 +158,9 @@ Usage:
   dnas tx inspect|verify              decode and check a transaction before submitting
   dnas tx export -address A [-o F]    an address's history as CSV or JSON
   dnas assets [show ID]               what assets exist, and who holds them
+  dnas stealth new|pay|scan|spend     one-time stealth addresses
+  dnas confidential shield|send|unshield  Pedersen confidential amounts
+  dnas frost keygen|sign|address      FROST threshold Ed25519
   dnas script new -type TYPE          build a spending condition and its address
   dnas script inspect|spend           disassemble a script / spend from its address
   dnas name resolve NAME              resolve a name, proving it against the chain

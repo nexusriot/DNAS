@@ -97,10 +97,11 @@ func (bc *Blockchain) RichList(limit int) RichList {
 	top := &holderHeap{}
 	heap.Init(top)
 	bc.state.Range(func(addr string, acc Account) bool {
-		if acc.Balance == 0 {
+		if acc.Balance == 0 || isReservedKey(addr) {
 			// An account with no coin is not a holder. It can still exist — an asset
 			// holder, or an address whose balance was spent to zero — and listing it
-			// would push a real holder out of the ranking.
+			// would push a real holder out of the ranking. A reserved key (the
+			// confidential pool) holds coin that is not anyone's public balance.
 			return true
 		}
 		heap.Push(top, RichListEntry{

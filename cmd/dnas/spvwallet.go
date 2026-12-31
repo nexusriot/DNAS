@@ -1005,8 +1005,18 @@ func (sw *SPVWallet) issue(base, keyFile string, args []string, save func()) {
 		fmt.Println(err)
 		return
 	}
+	fixed := false
+	kept := args[:0]
+	for _, a := range args {
+		if a == "-fixed" || a == "--fixed" {
+			fixed = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	args = kept
 	if len(args) < 2 {
-		fmt.Println("usage: dnas spv -api URL wallet -key FILE issue <ticker> <supply> [fee] [-meta HASH|-file PATH]")
+		fmt.Println("usage: dnas spv -api URL wallet -key FILE issue <ticker> <supply> [fee] [-fixed] [-meta HASH|-file PATH]")
 		return
 	}
 	supply, err := strconv.ParseUint(args[1], 10, 64)
@@ -1038,7 +1048,7 @@ func (sw *SPVWallet) issue(base, keyFile string, args []string, save func()) {
 		fmt.Println("metadata is not hex:", err)
 		return
 	}
-	issue := &core.AssetIssue{Ticker: args[0], Supply: supply, Metadata: metaBytes}
+	issue := &core.AssetIssue{Ticker: args[0], Supply: supply, Metadata: metaBytes, Fixed: fixed}
 	tx := core.Transaction{From: w.Address(), Fee: fee, Nonce: nonce, Issue: issue}
 	if err := tx.Sign(w); err != nil {
 		fmt.Println("sign:", err)

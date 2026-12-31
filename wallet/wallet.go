@@ -227,6 +227,11 @@ func (w *Wallet) SignRaw(msg []byte) []byte { return ed25519.Sign(w.priv, msg) }
 // PublicKey returns the raw 32-byte public key.
 func (w *Wallet) PublicKey() []byte { return append([]byte(nil), w.pub...) }
 
+// Seed returns the 32-byte Ed25519 seed. Callers that derive a related key
+// (the X25519 form used to decrypt a confidential opening) need it; ordinary
+// signing does not.
+func (w *Wallet) Seed() []byte { return append([]byte(nil), w.priv.Seed()...) }
+
 type walletFile struct {
 	Seed    string `json:"seed"`    // hex of the 32-byte Ed25519 seed
 	Address string `json:"address"` // informational only

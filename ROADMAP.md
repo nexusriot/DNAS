@@ -114,11 +114,12 @@ sections matter most for "toy → real".
   What remains: (a) the restart replay is O(chain) — a tip marker in the file
   header would let a clean restart skip it, but the replay also rebuilds the
   undo logs, transaction index, filter-header chain and history accumulator, so
-  the marker alone is not enough (deferred); (b) `Lookup` has no error return,
-  so a read error on the file panics rather than being something a caller can
-  handle; (c) memory is still the default, and `-diskstate` has not been benchmarked
-  against a large ledger; (d) `StateFlushStatus` is not yet wired into `/health`
-  and `/metrics`.
+  the marker alone is not enough (deferred); (c) memory is still the default, and `-diskstate` has not been benchmarked
+  against a large ledger.
+
+  Since then: a failed account-file read is recorded and the block, the API and
+  the mempool refuse to treat the account as empty (`StateReadError`), and
+  `StateFlushStatus` is on `/health` and `/metrics`.
 - ~~**`[M]` Prune the STORE, not just memory.**~~ **Done.** `-prune` bounded a
   node's resident size while the file kept every original record, so a pruning
   node still paid full disk for history it had discarded and still replayed all
@@ -490,12 +491,15 @@ sections matter most for "toy → real".
 
   What is still open: FREEZE, which needs per-holder state committed in the state
   root and is the least defensible of the three anyway, paying fees in an
-  asset, which is a much deeper change to fee accounting and conservation, and
-  a fixed-supply flag ON the issuance (today: issue, then seal).
-- **`[L]` Confidential amounts / stealth addresses.** Amounts and parties are fully
-  public; Dandelion++ only hides a tx's *origin* at relay time. Pedersen-commitment
-  confidential amounts plus one-time stealth addresses would add real on-chain
-  privacy.
+  asset, which is a much deeper change to fee accounting and conservation.
+  A fixed-supply flag on the issuance (`issuefixed`, `AssetIssue.Fixed`,
+  `dnas spv wallet issue -fixed`) seals the supply at birth.
+- ~~**`[L]` Confidential amounts / stealth addresses.**~~ **Done.** `confidential`
+  gates stealth payments and Pedersen commitments. `dnas stealth` pays a
+  one-time address; `dnas confidential shield|send|unshield` moves value as a
+  commitment, with a 64-bit range proof. Fees stay in public coin. The
+  implementation is a learning one: openings live in a local file, and a
+  confidential transfer names the recipient's public key.
 
 ## 4. Mempool & fee policy
 
@@ -634,20 +638,22 @@ sections matter most for "toy → real".
   paid immediately, and moving to the next state reveals the closer's
   revocation preimage so a published stale close can be swept. Each party holds
   the counterparty's signature on their own close and adds their own only when
-  they broadcast. The delay is an absolute HTLC timeout, so a long-lived
-  channel must refresh and both parties must watch. No consensus change:
-  HTLCs, 2-of-2 and multi-output transfers already exist. There is still no
-  routing and no watchtower.
+  they broadcast. The default delay is an absolute HTLC timeout, so a
+  long-lived channel must refresh. `-relative` (the `csv` upgrade) measures the
+  delay from the close's confirmation. `channel settle` is a cooperative close
+  that pays both balances immediately. `channel tower-export` / `tower-watch`
+  let a watchtower broadcast pre-signed justice claims without a spend key.
+  There is still no routing.
 
 - **`[M]` PSBT-style partial signatures as a FORMAT.** `dnas multisig` and
   `dnas sponsor` pass a transaction between signers as a JSON envelope carrying
   the network it is for, which works and is not interoperable with anything: a
   documented, versioned partial-signature encoding would be. Do it before
   hardware-wallet support, which would otherwise have to speak the JSON.
-- **`[L]` FROST threshold Ed25519 (deferred).** M-of-N signing that looks like
-  a single key on chain — smaller and more private than the on-chain multisig
-  script, and a natural fit for an Ed25519 chain with no xpubs. Needs a careful
-  two-round signing protocol with nonce commitments; not started.
+- ~~**`[L]` FROST threshold Ed25519.**~~ **Done.** `dnas frost keygen|sign|address`
+  implements RFC 9591 FROST(Ed25519, SHA-512). The aggregate is an ordinary
+  Ed25519 signature, so consensus is unchanged. Key generation is the
+  trusted-dealer construction; the dealer sees the group secret.
 - **`[L]` Multiple named wallets per node (deferred).** One node, several
   wallets, each with its own API token — which also retires the single shared
   token as the only authorization the API has. Today a node has exactly one

@@ -75,6 +75,9 @@ func trieKeyFor(addr string) trieKey {
 	if isAssetSupplyKey(addr) {
 		return trieKey(sha256.Sum256([]byte("dnas-trie-asset:" + assetIDFromSupplyKey(addr))))
 	}
+	if addr == confPoolKey {
+		return trieKey(sha256.Sum256([]byte("dnas-trie-confpool")))
+	}
 	return trieKey(sha256.Sum256([]byte("dnas-trie-key:" + addr)))
 }
 

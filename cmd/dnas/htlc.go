@@ -20,9 +20,9 @@ import (
 // contracts — the building block of cross-chain atomic swaps.
 //
 //	dnas htlc new                              mint a random preimage + its hash
-//	dnas htlc address  -hash H -recipient R -sender S -timeout T
-//	dnas htlc claim    -wallet FILE -hash H -sender S -timeout T -preimage P -to ADDR [-api URL] [-fee F]
-//	dnas htlc refund   -wallet FILE -hash H -recipient R -timeout T -to ADDR [-api URL] [-fee F]
+//	dnas htlc address  -hash H -recipient R -sender S (-timeout T | -delay D)
+//	dnas htlc claim    -wallet FILE -hash H -sender S (-timeout T | -delay D) -preimage P -to ADDR [-api URL] [-fee F]
+//	dnas htlc refund   -wallet FILE -hash H -recipient R (-timeout T | -delay D) -to ADDR [-api URL] [-fee F]
 //
 // claim is run by the recipient's wallet (revealing the preimage); refund by the
 // sender's wallet (valid only from the timeout height on). Both sweep the whole
@@ -31,9 +31,10 @@ func runHTLC(args []string) {
 	if len(args) == 0 {
 		fmt.Println(`usage: dnas htlc <new | address | claim | refund | swap> [flags]
   new                                  print a fresh preimage and its sha256 hash
-  address -hash -recipient -sender -timeout      derive the contract address (offline)
-  claim   -wallet -hash -sender -timeout -preimage -to [-asset ID] [-api -fee]  spend via the hashlock
-  refund  -wallet -hash -recipient -timeout -to     [-asset ID] [-api -fee]     reclaim after timeout
+  address -hash -recipient -sender (-timeout | -delay)   derive the contract address (offline)
+  claim   -wallet -hash -sender (-timeout | -delay) -preimage -to [-asset ID] [-api -fee]  spend via the hashlock
+  refund  -wallet -hash -recipient (-timeout | -delay) -to     [-asset ID] [-api -fee]     reclaim after the lock
+  -delay is a relative lock (csv upgrade): refund opens that many blocks after funding
   swap    -hash -asset-owner -coin-owner -asset ID ...   plan both legs of an asset-for-coin swap`)
 		return
 	}
@@ -72,8 +73,9 @@ func htlcAddressCmd(args []string) {
 	recipient := fs.String("recipient", "", "recipient public key (hex)")
 	sender := fs.String("sender", "", "sender public key (hex)")
 	timeout := fs.Uint64("timeout", 0, "refund timeout height")
+	delay := fs.Uint64("delay", 0, "relative refund delay in blocks (csv; exclusive with -timeout)")
 	_ = fs.Parse(args)
-	addr, err := wallet.HTLCAddress(*hash, *recipient, *sender, *timeout)
+	addr, err := htlcAddr(*hash, *recipient, *sender, *timeout, *delay)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -93,6 +95,7 @@ func htlcSpend(args []string, claim bool) {
 	walletPath := fs.String("wallet", "wallet.json", "wallet key file for the spending party")
 	hash := fs.String("hash", "", "sha256(preimage) hex")
 	timeout := fs.Uint64("timeout", 0, "refund timeout height")
+	delay := fs.Uint64("delay", 0, "relative refund delay in blocks (csv; exclusive with -timeout)")
 	to := fs.String("to", "", "address to sweep the contract balance to")
 	fee := fs.Uint64("fee", core.DefaultMinRelayFee*1000, "fee in base units")
 	asset := fs.String("asset", "", "sweep this native asset instead of coin (the fee is still paid in the contract's coin)")
@@ -121,7 +124,7 @@ func htlcSpend(args []string, claim bool) {
 	} else {
 		recPub, sndPub = *recipient, w.PublicKeyHex()
 	}
-	addr, err := wallet.HTLCAddress(*hash, recPub, sndPub, *timeout)
+	addr, err := htlcAddr(*hash, recPub, sndPub, *timeout, *delay)
 	if err != nil {
 		log.Fatalf("bad script: %v", err)
 	}
@@ -144,7 +147,7 @@ func htlcSpend(args []string, claim bool) {
 			log.Fatalf("contract holds none of asset %s", *asset)
 		}
 	}
-	htlcScript, err := htlcScriptFromHex(*hash, recPub, sndPub, *timeout)
+	htlcScript, err := htlcScriptFromHex(*hash, recPub, sndPub, *timeout, *delay)
 	if err != nil {
 		log.Fatalf("bad htlc script: %v", err)
 	}
@@ -192,9 +195,10 @@ func loadWallet(path string) (*wallet.Wallet, error) {
 
 // account mirrors the JSON returned by GET /account/{addr}.
 type account struct {
-	Balance uint64            `json:"balance"`
-	Nonce   uint64            `json:"nonce"`
-	Assets  map[string]uint64 `json:"assets"`
+	Balance      uint64            `json:"balance"`
+	Nonce        uint64            `json:"nonce"`
+	Assets       map[string]uint64 `json:"assets"`
+	CreditHeight uint64            `json:"credit_height"`
 }
 
 func fetchAccount(base, addr string) (account, error) {
@@ -239,7 +243,17 @@ func postJSON(url string, v any) error {
 // htlcScriptFromHex builds the script from the hex the command line carries.
 // The address derivation validates the lengths, so a malformed key or hash is
 // reported by whoever asked for the address; this only has to decode.
-func htlcScriptFromHex(hash, recipient, sender string, timeout uint64) (*core.HTLCScript, error) {
+func htlcAddr(hash, recipient, sender string, timeout, delay uint64) (string, error) {
+	if delay != 0 && timeout != 0 {
+		return "", fmt.Errorf("an htlc uses either -timeout or -delay, not both")
+	}
+	if delay != 0 {
+		return wallet.HTLCDelayAddress(hash, recipient, sender, delay)
+	}
+	return wallet.HTLCAddress(hash, recipient, sender, timeout)
+}
+
+func htlcScriptFromHex(hash, recipient, sender string, timeout, delay uint64) (*core.HTLCScript, error) {
 	h, err := core.ParseHex(hash)
 	if err != nil {
 		return nil, fmt.Errorf("hash: %w", err)
@@ -252,5 +266,5 @@ func htlcScriptFromHex(hash, recipient, sender string, timeout uint64) (*core.HT
 	if err != nil {
 		return nil, fmt.Errorf("sender: %w", err)
 	}
-	return &core.HTLCScript{Hash: h, Recipient: r, Sender: snd, Timeout: timeout}, nil
+	return &core.HTLCScript{Hash: h, Recipient: r, Sender: snd, Timeout: timeout, Delay: delay}, nil
 }

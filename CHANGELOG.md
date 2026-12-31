@@ -31,6 +31,29 @@ benchmarks found in them.
   and the remote party is paid immediately. `channel watch` claims a
   delayed output and punishes a revoked close. Unidirectional channels
   are unchanged.
+- **Relative timelocks (`csv`).** An HTLC can refund `Delay` blocks after
+  the contract is funded, and a script can use `OP_CHECKSEQUENCEVERIFY`.
+  The funding height is committed as `CreditHeight` from the upgrade on.
+  Bidirectional channels take `-relative` so a force-close delay starts
+  when the close confirms.
+- **Cooperative channel close.** `dnas channel settle` pays both balances
+  of a bidirectional channel immediately, with no delay.
+- **Channel watchtower.** `channel tower-export` writes pre-signed justice
+  claims; `channel tower-watch` broadcasts them and holds no spend key.
+
+### Consensus, privacy, and threshold signing
+
+- **Disk-state read errors.** A failed account-file read is recorded instead of
+  panicking or looking like an empty account. Block application, `/account`,
+  `/balance`, `/health` and the mempool fail closed.
+- **Fixed supply at issuance (`issuefixed`).** `AssetIssue.Fixed` seals an
+  asset when it is issued. `dnas spv wallet issue -fixed`.
+- **Confidential amounts and stealth addresses (`confidential`).** Shield,
+  confidential transfer and unshield use Pedersen commitments and 64-bit range
+  proofs. Stealth payments use a one-time address. `dnas stealth` and
+  `dnas confidential`.
+- **FROST threshold Ed25519.** `dnas frost` produces a signature that verifies
+  as ordinary Ed25519. Trusted-dealer key generation.
 
 ### Review fixes (whole-tree review, all modules)
 

@@ -131,6 +131,20 @@ func ScriptTimeLock(pubKeyHex string, height uint64) (string, error) {
 		Build()
 }
 
+// ScriptSequenceLock requires a signature AND a relative delay: the key may
+// not spend until the account has been funded for `delay` blocks.
+//
+// Witness: [signature]
+func ScriptSequenceLock(pubKeyHex string, delay uint64) (string, error) {
+	if delay == 0 || delay > MaxCSVDelay {
+		return "", fmt.Errorf("sequence delay must be 1..%d, got %d", MaxCSVDelay, delay)
+	}
+	return NewScript().
+		PushUint(delay).Op(opCheckSequenceVerify).
+		PushHex(pubKeyHex).Op(opCheckSig).
+		Build()
+}
+
 // ScriptHTLC is the hash-time-locked contract, written in the language rather
 // than hard-coded: either the recipient reveals a preimage, or the sender
 // reclaims it after a timeout.
@@ -199,10 +213,11 @@ func DisassembleScript(scriptHex string) (string, error) {
 		opEqualVerify: "EQUALVERIFY", opVerify: "VERIFY", opTrue: "TRUE",
 		opFalse: "FALSE", opSha256: "SHA256", opCheckSig: "CHECKSIG",
 		opCheckSigVerify: "CHECKSIGVERIFY", opCheckMultiSig: "CHECKMULTISIG",
-		opCheckMultiSigVerfy: "CHECKMULTISIGVERIFY",
-		opCheckHeightVerify:  "CHECKHEIGHTVERIFY",
-		opCheckSenderVerify:  "CHECKSENDERVERIFY",
-		opIf:                 "IF", opElse: "ELSE", opEndIf: "ENDIF",
+		opCheckMultiSigVerfy:  "CHECKMULTISIGVERIFY",
+		opCheckHeightVerify:   "CHECKHEIGHTVERIFY",
+		opCheckSequenceVerify: "CHECKSEQUENCEVERIFY",
+		opCheckSenderVerify:   "CHECKSENDERVERIFY",
+		opIf:                  "IF", opElse: "ELSE", opEndIf: "ENDIF",
 	}
 	var out []string
 	for i := 0; i < len(raw); {

@@ -73,7 +73,7 @@ func (m *Mempool) pendingCreditLocked(addr string) uint64 {
 		if !ok {
 			continue
 		}
-		if tx.IsAssetTransfer() || tx.IsIssue() {
+		if tx.IsAssetTransfer() || tx.IsIssue() || tx.IsConfidential() {
 			continue
 		}
 		for _, o := range tx.outputs() {

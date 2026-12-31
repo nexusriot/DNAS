@@ -45,6 +45,16 @@ func stateLeaf(addr string, acc Account) string {
 	if acc.Supply != 0 || acc.Fixed {
 		s = fmt.Sprintf("%s|supply:%d|fixed:%t", s, acc.Supply, acc.Fixed)
 	}
+	// The credit height is committed only when set, so a chain that never
+	// activated relative timelocks keeps every leaf it already had.
+	if acc.CreditHeight != 0 {
+		s = fmt.Sprintf("%s|credit:%d", s, acc.CreditHeight)
+	}
+	// A confidential commitment is appended only when set, so an account that
+	// never shielded keeps the leaf it always had.
+	if len(acc.ConfCommit) > 0 {
+		s = fmt.Sprintf("%s|conf:%s", s, acc.ConfCommit.String())
+	}
 	return hashBytes([]byte(s))
 }
 
@@ -70,6 +80,9 @@ func accountIsCanonical(acc Account) error {
 		if !isCanonicalAssetID(id) {
 			return fmt.Errorf("asset id %q is not one consensus derives", id)
 		}
+	}
+	if n := len(acc.ConfCommit); n != 0 && n != 32 {
+		return fmt.Errorf("confidential commitment is %d bytes, want 32", n)
 	}
 	return nil
 }

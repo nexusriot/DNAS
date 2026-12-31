@@ -141,7 +141,7 @@ func (r *assetRun) step(tx Transaction) error {
 		r.own[id] = addSat(r.own[id], tx.Issue.Supply)
 		// The issuance creates the record once UpgradeAssetSupply is active. If
 		// it is not, a later seal is refused by the height rule instead.
-		r.supply[id] = Account{Owner: tx.From, Supply: tx.Issue.Supply, Fixed: tx.Issue.IsNonFungible()}
+		r.supply[id] = Account{Owner: tx.From, Supply: tx.Issue.Supply, Fixed: tx.Issue.IsNonFungible() || tx.Issue.Fixed}
 		r.tracked[id], r.queued[id] = true, true
 	case tx.IsAssetOp():
 		id := tx.AssetID

@@ -53,6 +53,15 @@ type Transaction struct {
 	// without one keeps the txid it always had.
 	Name *NameOp `json:"name,omitempty"`
 
+	// Stealth is the ephemeral X25519 public key of a stealth payment. The
+	// recipient address is the one-time key derived from it. Encoded only
+	// when present.
+	Stealth HexBytes `json:"stealth,omitempty"`
+
+	// Confidential carries a shield, confidential transfer, or unshield.
+	// Encoded only when present. See confidential.go.
+	Confidential *ConfidentialOp `json:"confidential,omitempty"`
+
 	// Single-signature authorization.
 	PubKey    HexBytes `json:"pubkey,omitempty"`
 	Signature HexBytes `json:"signature,omitempty"`
@@ -169,10 +178,11 @@ type MultisigScript struct {
 //     reaches Timeout, letting the sender reclaim coins the recipient never
 //     claimed.
 type HTLCScript struct {
-	Hash      HexBytes `json:"hash"`      // sha256(preimage)
-	Recipient HexBytes `json:"recipient"` // public key that can claim with the preimage
-	Sender    HexBytes `json:"sender"`    // public key that can refund after Timeout
-	Timeout   uint64   `json:"timeout"`   // height at/after which the refund path opens
+	Hash      HexBytes `json:"hash"`            // sha256(preimage)
+	Recipient HexBytes `json:"recipient"`       // public key that can claim with the preimage
+	Sender    HexBytes `json:"sender"`          // public key that can refund after Timeout
+	Timeout   uint64   `json:"timeout"`         // height at/after which the refund path opens
+	Delay     uint64   `json:"delay,omitempty"` // blocks after funding before the refund path opens; 0 means Timeout
 }
 
 // CheckTxSanity validates every consensus rule about a non-coinbase transaction
@@ -210,6 +220,17 @@ func CheckTxSanity(tx Transaction) error {
 	if tx.Expiry != 0 && tx.LockUntil > tx.Expiry {
 		return fmt.Errorf("impossible height window: lock_until %d is above expiry %d", tx.LockUntil, tx.Expiry)
 	}
+	if tx.HTLC != nil {
+		if tx.HTLC.Delay > MaxCSVDelay {
+			return fmt.Errorf("htlc delay %d exceeds the maximum %d", tx.HTLC.Delay, MaxCSVDelay)
+		}
+		if tx.HTLC.Delay != 0 && tx.HTLC.Timeout != 0 {
+			return errors.New("an htlc uses either an absolute timeout or a relative delay, not both")
+		}
+		if tx.HTLC.Delay == 0 && tx.HTLC.Timeout == 0 {
+			return errors.New("an htlc needs a timeout height or a relative delay")
+		}
+	}
 	if len(tx.FeePayer) > MaxAddressBytes {
 		return fmt.Errorf("fee payer address too long (%d > %d)", len(tx.FeePayer), MaxAddressBytes)
 	}
@@ -238,6 +259,11 @@ func CheckTxSanity(tx Transaction) error {
 	for _, o := range tx.Outputs {
 		if isReservedKey(o.To) {
 			return errors.New("an address may not occupy a name record's state key")
+		}
+	}
+	if tx.IsConfidential() || len(tx.Stealth) > 0 {
+		if err := checkConfidentialShape(tx); err != nil {
+			return err
 		}
 	}
 	if tx.IsNameOp() {
@@ -323,6 +349,10 @@ func CheckTxSanity(tx Transaction) error {
 		}
 		if tx.Amount == 0 {
 			return errors.New("empty asset transfer")
+		}
+	case tx.IsConfidential():
+		if err := checkConfidentialShape(tx); err != nil {
+			return err
 		}
 	default:
 		if tx.To == "" {
@@ -496,7 +526,17 @@ func (t Transaction) VaultHotNotReady(height uint64) bool {
 // such restriction. Enforced in block application and honoured during mempool
 // selection so the miner never builds a block its own rules would reject.
 func (t Transaction) HTLCRefundNotReady(height uint64) bool {
-	return t.HTLC != nil && len(t.Preimage) == 0 && height < t.HTLC.Timeout
+	if t.HTLC == nil || len(t.Preimage) != 0 {
+		return false
+	}
+	// A relative refund is not decided here: its opening height depends on
+	// when the contract was funded, which is chain state. checkHTLCRefund
+	// applies that rule where the state is known. Reporting "ready" here
+	// would let an absolute-timeout check treat Delay as if it were a height.
+	if t.HTLC.Delay != 0 {
+		return false
+	}
+	return height < t.HTLC.Timeout
 }
 
 // IsCoinbase reports whether this is a coinbase (issuance) transaction.
@@ -747,7 +787,7 @@ func (t Transaction) verifyMultisig() error {
 // signature verification has no height context.
 func (t Transaction) verifyHTLC() error {
 	s := t.HTLC
-	addr, err := wallet.HTLCAddressRaw(s.Hash, s.Recipient, s.Sender, s.Timeout)
+	addr, err := wallet.HTLCAddressDelayRaw(s.Hash, s.Recipient, s.Sender, s.Timeout, s.Delay)
 	if err != nil {
 		return fmt.Errorf("invalid htlc script: %w", err)
 	}
@@ -811,7 +851,8 @@ func checkTxAddresses(tx Transaction) error {
 		// writes a name record. An empty To is legitimate for exactly those,
 		// and demanding an address of them would not tighten anything — it
 		// would make all three impossible from the activation height on.
-		if o.To == "" && (tx.IsIssue() || tx.IsAssetOp() || tx.IsNameOp()) {
+		if o.To == "" && (tx.IsIssue() || tx.IsAssetOp() || tx.IsNameOp() ||
+			(tx.Confidential != nil && tx.Confidential.Kind != ConfTransfer)) {
 			continue
 		}
 		if err := wallet.ValidateAddress(o.To); err != nil {

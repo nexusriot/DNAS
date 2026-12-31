@@ -37,6 +37,16 @@ type Account struct {
 	// ordinary account's JSON and state leaf are unchanged by their existence.
 	Supply uint64 `json:"supply,omitempty"`
 	Fixed  bool   `json:"fixed,omitempty"`
+	// CreditHeight is the block that first funded this account after its
+	// balance last returned to zero, recorded only once UpgradeCSV is active.
+	// A relative HTLC refund and OP_CHECKSEQUENCEVERIFY measure their delay
+	// from it. Zero means "not recorded": either the upgrade was not active
+	// when the coin arrived, or the account is empty.
+	CreditHeight uint64 `json:"credit_height,omitempty"`
+	// ConfCommit is the Pedersen commitment to this account's confidential
+	// balance. Empty means the account holds no confidential coin. The value
+	// itself is not on chain; the holder keeps the opening.
+	ConfCommit HexBytes `json:"conf_commit,omitempty"`
 }
 
 // Blockchain is a thread-safe chain of blocks plus the account state derived by
@@ -231,6 +241,14 @@ func (bc *Blockchain) Account(addr string) Account {
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	return bc.state.Get(addr)
+}
+
+// StateReadError is the first disk-ledger read that failed, or nil. A node
+// whose account file cannot be read must not answer as if accounts were empty.
+func (bc *Blockchain) StateReadError() error {
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+	return stateReadError(bc.state)
 }
 
 func (bc *Blockchain) Balance(addr string) uint64 { return bc.Account(addr).Balance }
@@ -1599,7 +1617,16 @@ func applyBlock(state StateDB, blocks []Block, block Block, cache *ValidationCac
 	if err != nil {
 		return nil, err
 	}
-	if root := commitStateRoot(cc, state, undo); block.StateRoot != root {
+	if err := stateReadError(state); err != nil {
+		applyUndo(state, undo)
+		return nil, err
+	}
+	root := commitStateRoot(cc, state, undo)
+	if err := stateReadError(state); err != nil {
+		applyUndo(state, undo)
+		return nil, err
+	}
+	if block.StateRoot != root {
 		applyUndo(state, undo)
 		return nil, fmt.Errorf("state root mismatch: got %q, want %q", block.StateRoot, root)
 	}
@@ -1767,6 +1794,14 @@ func checkTxAtHeight(tx Transaction, height uint64) error {
 	if tx.HTLCRefundNotReady(height) {
 		return fmt.Errorf("htlc refund before timeout (timeout %d > height %d)", tx.HTLC.Timeout, height)
 	}
+	if tx.HTLC != nil && tx.HTLC.Delay != 0 && !IsUpgradeActive(UpgradeCSV, height) {
+		return errors.New("relative htlc delays are not active at this height")
+	}
+	if tx.IsScript() && !IsUpgradeActive(UpgradeCSV, height) {
+		if seq, err := tx.ScriptSequence(); err == nil && seq != 0 {
+			return errors.New("relative script delays are not active at this height")
+		}
+	}
 	if tx.ScriptNotReady(height) {
 		min, _ := tx.ScriptMinHeight()
 		return fmt.Errorf("script height constraint unmet (needs height %d, this is %d)", min, height)
@@ -1816,6 +1851,12 @@ func checkTxAtHeight(tx Transaction, height uint64) error {
 	// Height-activated rule (consensus upgrade): non-fungible issuance.
 	if tx.Issue.IsNonFungible() && !IsUpgradeActive(UpgradeNonFungible, height) {
 		return errors.New("non-fungible asset issuance is not active at this height")
+	}
+	if tx.Issue != nil && tx.Issue.Fixed && !IsUpgradeActive(UpgradeIssueFixed, height) {
+		return errors.New("fixed-supply issuance is not active at this height")
+	}
+	if (tx.Confidential != nil || len(tx.Stealth) > 0) && !IsUpgradeActive(UpgradeConfidential, height) {
+		return errors.New("confidential amounts and stealth addresses are not active at this height")
 	}
 	// Height-activated rule (consensus upgrade): fee sponsorship.
 	if tx.IsSponsored() && !IsUpgradeActive(UpgradeFeeSponsor, height) {
@@ -1899,6 +1940,9 @@ func applyTxsAndCoinbase(state StateDB, blocks []Block, block Block, cache *Vali
 		if err := checkTxAtHeight(tx, height); err != nil {
 			return fail(&TxRejection{Index: i, Err: err})
 		}
+		if err := checkRelativeLocks(state, tx, height); err != nil {
+			return fail(&TxRejection{Index: i, Err: err})
+		}
 		minFee := BaseFeeFor(tx, baseFee)
 		if tx.Fee < minFee {
 			return fail(&TxRejection{Index: i, Err: fmt.Errorf("fee %d below per-byte base fee %d (%d bytes × %d)", tx.Fee, minFee, tx.Size(), baseFee)})
@@ -1934,7 +1978,9 @@ func applyTxsAndCoinbase(state StateDB, blocks []Block, block Block, cache *Vali
 	if acc.Balance+coinbase.Amount < acc.Balance {
 		return fail(errors.New("coinbase amount overflow"))
 	}
+	prev := acc.Balance
 	acc.Balance += coinbase.Amount
+	noteCredit(&acc, prev, height)
 	set(coinbase.To, acc)
 
 	// Everything above checks that each transaction is individually legal. This
@@ -1965,7 +2011,14 @@ func (bc *Blockchain) NextStateRoot(candidate Block) (string, error) {
 	// the nodes it writes are shared (they are content-addressed, so a candidate
 	// that becomes the next block has already warmed the cache) but the
 	// committer's own cursor must not move the chain's.
-	return commitStateRoot(bc.commitCtxAt(len(bc.blocks)-1), s, undo), nil
+	if err := stateReadError(s); err != nil {
+		return "", err
+	}
+	root := commitStateRoot(bc.commitCtxAt(len(bc.blocks)-1), s, undo)
+	if err := stateReadError(s); err != nil {
+		return "", err
+	}
+	return root, nil
 }
 
 // applyTxTo validates a single signed transfer against state and applies it via
@@ -1986,6 +2039,9 @@ func applyTxTo(state StateDB, tx Transaction, height, reserve, payerReserve uint
 	}
 	if tx.IsAssetTransfer() {
 		return applyAssetTransfer(state, tx, reserve, payerReserve, set)
+	}
+	if tx.Confidential != nil {
+		return applyConfidential(state, tx, height, reserve, payerReserve, set)
 	}
 	out, ok := tx.TotalOut()
 	if !ok {
@@ -2011,6 +2067,7 @@ func applyTxTo(state StateDB, tx Transaction, height, reserve, payerReserve uint
 	}
 	sender.Balance -= total
 	sender.Nonce++
+	noteDebit(&sender)
 	set(tx.From, sender)
 	if err := chargeSponsor(state, tx, payerReserve, set); err != nil {
 		return err
@@ -2023,7 +2080,9 @@ func applyTxTo(state StateDB, tx Transaction, height, reserve, payerReserve uint
 		if recip.Balance+o.Amount < recip.Balance {
 			return errors.New("recipient balance overflow")
 		}
+		prev := recip.Balance
 		recip.Balance += o.Amount
+		noteCredit(&recip, prev, height)
 		set(o.To, recip)
 	}
 	return nil
@@ -2061,6 +2120,7 @@ func applyIssue(state StateDB, tx Transaction, height, reserve, payerReserve uin
 	}
 	sender.Balance -= fee
 	sender.Nonce++
+	noteDebit(&sender)
 	id := IssuedAssetID(tx.From, tx.Nonce, tx.Issue)
 	sender = sender.withAssetDelta(id, int64(tx.Issue.Supply))
 	set(tx.From, sender)
@@ -2068,7 +2128,8 @@ func applyIssue(state StateDB, tx Transaction, height, reserve, payerReserve uin
 		// From the upgrade on, the total is committed state (assetsupply.go).
 		// A non-fungible token is fixed from birth; a fungible asset is open
 		// until its issuer seals it.
-		set(assetSupplyKey(id), Account{Owner: tx.From, Supply: tx.Issue.Supply, Fixed: tx.Issue.IsNonFungible()})
+		fixed := tx.Issue.IsNonFungible() || (tx.Issue.Fixed && IsUpgradeActive(UpgradeIssueFixed, height))
+		set(assetSupplyKey(id), Account{Owner: tx.From, Supply: tx.Issue.Supply, Fixed: fixed})
 	}
 	return chargeSponsor(state, tx, payerReserve, set)
 }
@@ -2155,6 +2216,7 @@ func applyAssetOp(state StateDB, tx Transaction, height, reserve, payerReserve u
 
 	sender.Balance -= fee
 	sender.Nonce++
+	noteDebit(&sender)
 	if delta != 0 {
 		sender = sender.withAssetDelta(tx.AssetID, delta)
 	}
@@ -2210,6 +2272,7 @@ func applyAssetTransfer(state StateDB, tx Transaction, reserve, payerReserve uin
 	}
 	sender.Balance -= fee
 	sender.Nonce++
+	noteDebit(&sender)
 	sender = sender.withAssetDelta(tx.AssetID, -int64(tx.Amount))
 	set(tx.From, sender)
 	if err := chargeSponsor(state, tx, payerReserve, set); err != nil {
@@ -2257,6 +2320,7 @@ func chargeSponsor(state StateDB, tx Transaction, reserve uint64, set func(strin
 			tx.FeePayer, payer.Balance, tx.Fee, reserve)
 	}
 	payer.Balance -= tx.Fee
+	noteDebit(&payer)
 	set(tx.FeePayer, payer)
 	return nil
 }

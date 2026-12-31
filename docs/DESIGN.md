@@ -379,8 +379,9 @@ What makes DNAS a cryptocurrency rather than just a hash-chain. Each item links 
   no external audit, and no economic-security guarantees. Don't secure value with
   it. (Difficulty is only clamped down to a trivial floor on a devnet/regtest,
   where `NoRetarget` holds it fixed for instant blocks.)
-- No smart contracts, no confidential amounts or recipient privacy (Dandelion++
-  only obscures which peer *originated* a transaction).
+- No smart contracts. Confidential amounts and stealth addresses exist behind
+  the `confidential` upgrade; until it is scheduled, amounts and parties stay
+  public, and Dandelion++ only obscures which peer *originated* a transaction.
 
 ---
 
@@ -632,16 +633,19 @@ canonical bytes.
     covered by the txid but by no signature, so a relay could otherwise change a
     transaction's id and inflate the byte size its base fee is charged on.
 - **Hash-time-locked contract (HTLC):** `From` must equal the hash of the
-  `HTLCScript{Hash, Recipient, Sender, Timeout}`. Two spend branches unlock it:
+  `HTLCScript{Hash, Recipient, Sender, Timeout}` — or, once `csv` is active,
+  `{Hash, Recipient, Sender, Delay}`. Two spend branches unlock it:
   the *claim* branch needs a `Preimage` where `sha256(Preimage) == Hash` plus a
   signature by `Recipient` (valid at any height); the *refund* branch needs a
-  signature by `Sender` and is only valid once the chain reaches `Timeout`. The
-  timeout is a height rule enforced at block application (like `LockUntil`), since
-  signature verification has no height context. Because the claim publishes the
-  preimage on-chain, HTLCs compose into **cross-chain atomic swaps**: revealing
-  the secret to claim on one chain lets the counterparty claim the mirror on the
-  other. Same address format as any account, so it is funded by an ordinary
-  transfer.
+  signature by `Sender` and is only valid once the chain reaches `Timeout`, or
+  once `Delay` blocks have passed since the contract account's `CreditHeight`.
+  The timeout and the delay are height rules enforced at block application
+  (like `LockUntil`), since signature verification has no height context.
+  Because the claim publishes the preimage on-chain, HTLCs compose into
+  **cross-chain atomic swaps**: revealing the secret to claim on one chain lets
+  the counterparty claim the mirror on the other. Same address format as any
+  account, so it is funded by an ordinary transfer. A zero `Delay` encodes and
+  hashes exactly as an absolute HTLC always did.
 
 **Multi-recipient transfers.** `Outputs []Output{To, Amount}` pays several
 addresses from one transaction: one fee, one nonce, one signature, and one copy of
@@ -946,7 +950,9 @@ leaves open:
    mempool and another in the block — it would verify in one place and fail in
    the other. Aborting makes the height a constraint on WHEN, never an input to
    WHAT. The requirement it records is enforced in `checkTxAtHeight`, the same
-   split the HTLC and the vault already use.
+   split the HTLC and the vault already use. `OP_CHECKSEQUENCEVERIFY` (`csv`)
+   does the same for a relative delay, measured from the account's
+   `CreditHeight`.
 
 3. **The witness is data and is never executed.** A witness that could carry
    operations would let the spender rewrite the predicate it is supposed to
@@ -1165,10 +1171,11 @@ config), which refuses an unknown name outright — a misspelled upgrade that
 silently never activates means being forked off a network where the others did.
 The first two were `UpgradeMultiOutput`, which gates multi-recipient transfers
 (§5), and `UpgradeDustLimit`, a worked example that rejects coin transfers below
-`DustThreshold`; sixteen exist now (`knownUpgrades`: `dustlimit`, `multioutput`,
+`DustThreshold`; nineteen exist now (`knownUpgrades`: `dustlimit`, `multioutput`,
 `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`,
 `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`,
-`bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply`). Besides *height* activation, an upgrade can be put to a miner
+`bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply`, `csv`,
+`issuefixed`, `confidential`). Besides *height* activation, an upgrade can be put to a miner
 version-bit vote (BIP9, [`core/versionbits.go`](../core/versionbits.go)): the
 header carries a `Version` field, `-deployments name:bit:start:timeout:window:threshold`
 defines a vote, `-signalbits` sets which bits this node's miner signals, and
@@ -2974,11 +2981,16 @@ dnas channel close  -in bob-channel.json -key bob.json           # the only on-c
 # bidirectional: either party can be paid, so an old state is punishable.
 # Each party holds the other's signature on THEIR close; funding is refused
 # until that signature is on disk. `channel watch` claims a delayed output
-# and punishes a revoked close.
+# and punishes a revoked close. `-relative` measures that delay from the
+# close's confirmation (needs `csv`). `channel settle` pays both balances
+# immediately. `channel tower-export` signs justice claims a watchtower can
+# broadcast without holding a spend key.
 dnas channel open -bidirectional -key alice.json -peer-pubkey BOB_PUB -amount 5 -peer-amount 5
 dnas channel countersign -bidirectional -in channel-offer.json -key bob.json
 dnas channel arm -in channel.json -key alice.json -accept channel-accept.json
 dnas channel arm -in bob-channel.json -key bob.json -ack channel-arm-ack.json
+dnas channel settle -in channel.json -key alice.json -o settle.json
+dnas channel settle -in bob-channel.json -key bob.json -accept settle.json
 
 # spending conditions, as scripts rather than hard-coded shapes
 dnas script new -type timelock -api localhost:8080 -pubkey PUB -height 1000 -o tl.json
@@ -4047,11 +4059,12 @@ The same limits in brief, one line of reasoning each; the sections above go deep
   A bidirectional one (`dnas channel -bidirectional`) lets either party pay,
   with revocation and a penalty: each state has two closes, the closer's
   balance is delayed in an HTLC, and publishing a revoked close lets the
-  other party take that HTLC. The delay is an absolute height, so a long-lived
-  channel must refresh and both parties must watch the chain; there is no
-  routing, no HTLC hop, and no watchtower. The unidirectional receiver must
-  also close before the refund's expiry, or the funder can take the capacity
-  back.
+  other party take that HTLC. The default delay is an absolute height, so a
+  long-lived channel must refresh; `-relative` measures it from the close.
+  `channel settle` closes cooperatively. A watchtower can broadcast pre-signed
+  justice claims. There is still no routing and no HTLC hop. The unidirectional
+  receiver must also close before the refund's expiry, or the funder can take
+  the capacity back.
 - An asset's issuer can mint and burn once `assetops` activates, so a holder is
   trusting them not to dilute. There is no freeze authority and no way to renounce
   minting — both need per-asset state the state root does not commit yet.

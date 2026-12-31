@@ -81,7 +81,7 @@ func (t Transaction) IsNameOp() bool { return t.Name != nil }
 // a released name record rather than store a husk of one.
 func (a Account) isEmpty() bool {
 	return a.Balance == 0 && a.Nonce == 0 && len(a.Assets) == 0 && a.Owner == "" && a.Expires == 0 &&
-		a.Supply == 0 && !a.Fixed
+		a.Supply == 0 && !a.Fixed && len(a.ConfCommit) == 0
 }
 
 // nameStateKey is where a name's record lives in the account map.
@@ -250,6 +250,7 @@ func applyNameOp(state StateDB, tx Transaction, height, reserve, payerReserve ui
 
 	sender.Balance -= fee
 	sender.Nonce++
+	noteDebit(&sender)
 	set(tx.From, sender)
 
 	if rec.Owner == "" {

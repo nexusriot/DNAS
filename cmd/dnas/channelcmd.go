@@ -63,7 +63,10 @@ func runChannel(args []string) {
     finish      -revoke channel-revoke.json
     done        -ack channel-revoke-ack.json
     close       force-close with the latest settled state
-    watch       punish a stale close and claim delayed outputs`)
+    settle      cooperatively close and pay both balances immediately
+    watch       punish a stale close and claim delayed outputs
+    tower-export  sign justice claims for a watchtower (no spend key in the file)
+    tower-watch   broadcast those claims; needs no wallet`)
 		return
 	}
 	if biCommand(args[0], args[1:]) {
@@ -89,8 +92,14 @@ func runChannel(args []string) {
 			biDone(args[1:])
 		case "close":
 			biClose(args[1:])
+		case "settle":
+			biSettle(args[1:])
 		case "watch":
 			biWatch(args[1:])
+		case "tower-export":
+			biTowerExport(args[1:])
+		case "tower-watch":
+			biTowerWatch(args[1:])
 		case "status":
 			biStatus(args[1:])
 		default:
@@ -117,7 +126,7 @@ func runChannel(args []string) {
 		channelRefund(args[1:])
 	case "status":
 		channelStatus(args[1:])
-	case "commit", "finish", "done", "watch":
+	case "commit", "finish", "done", "watch", "settle", "tower-export", "tower-watch":
 		fmt.Println(args[0], "is a bidirectional-channel command; pass -bidirectional or a bidirectional channel file")
 	default:
 		fmt.Println("unknown channel command:", args[0],
@@ -127,7 +136,7 @@ func runChannel(args []string) {
 
 func biCommand(cmd string, args []string) bool {
 	switch cmd {
-	case "commit", "finish", "done", "watch":
+	case "commit", "finish", "done", "watch", "settle", "tower-export", "tower-watch":
 		return true
 	}
 	for _, a := range args {

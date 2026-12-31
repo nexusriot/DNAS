@@ -7,6 +7,9 @@ Module `github.com/nexusriot/DNAS/wallet` — key management for DNAS.
   (`Address`, `AddressFromPubKey`, `AddressFromPubKeyHex`). `ValidateAddress`
   rejects mistyped addresses via the checksum.
 - Signing and verification (`Sign`, `Verify`).
+- Edwards25519 arithmetic, Pedersen commitments and 64-bit range proofs,
+  stealth meta-addresses, and RFC 9591 FROST(Ed25519, SHA-512). A FROST
+  signature verifies with the ordinary Ed25519 check.
 - **Message** signing (`message.go`: `SignMessage`, `VerifyMessage`,
   `MessagePreimage`) — proving control of an address without spending from it.
   The preimage is a *domain-tagged*, length-committed hash, so a message

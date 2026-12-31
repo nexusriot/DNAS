@@ -53,26 +53,13 @@ func TestDiskStateReadErrorIsNotAMissingAccount(t *testing.T) {
 	}
 	_ = s.base.f.Close() // every read now fails
 
-	defer func() {
-		r := recover()
-		if r == nil {
-			t.Fatal("a failed read was reported as an absent account")
-		}
-		if !strings.Contains(strings.ToLower(errString(r)), "account file") {
-			t.Fatalf("unexpected panic: %v", r)
-		}
-	}()
-	s.Lookup("alice")
-}
-
-func errString(r any) string {
-	if e, ok := r.(error); ok {
-		return e.Error()
+	acc, ok := s.Lookup("alice")
+	if ok || acc.Nonce != 0 {
+		t.Fatalf("a failed read returned %+v present=%v", acc, ok)
 	}
-	if s, ok := r.(string); ok {
-		return s
+	if s.ReadError() == nil || !strings.Contains(s.ReadError().Error(), "account file") {
+		t.Fatalf("failed read was not recorded: %v", s.ReadError())
 	}
-	return ""
 }
 
 // A failed index write used to be dropped on the floor, and the index served

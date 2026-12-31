@@ -155,6 +155,10 @@ arm64 hosts resolve the same pin.
 | `TestBiChannelCloseAndClaim` | a bidirectional close paying the remote party the wrong amount, or the delayed output never becoming claimable |
 | `TestBiChannelPunishesARevokedClose` | a revoked close that is not punished, or a punishment that does not take the delayed output |
 | `TestBiChannelFundRefusedUntilArmed` | funding a bidirectional channel before each party holds their signed close |
+| `TestRelativeHTLCRefund` | a relative HTLC refund mined before its delay, or never becoming minable after it |
+| `TestBiChannelRelativeCloseAndClaim` | a relative force-close whose delayed output never becomes claimable |
+| `TestBiChannelCooperativeClose` | a cooperative close that does not pay both parties their current balances |
+| `TestBiChannelWatchtowerPunishes` | a watchtower that cannot punish a revoked close without a spend key |
 
 ## Adding a test
 

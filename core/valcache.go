@@ -170,6 +170,15 @@ func VerifyOps(tx Transaction) int {
 	if tx.FeePayer != "" {
 		ops++
 	}
+	// A confidential proof is 64 bit-proofs, each two scalar checks, plus the
+	// linking or opening check. Charged at that worst case so a block of them
+	// cannot outrun MaxBlockVerifyOps.
+	if tx.Confidential != nil {
+		ops += 80
+		if tx.Confidential.Kind == ConfTransfer {
+			ops += 80
+		}
+	}
 	return ops
 }
 

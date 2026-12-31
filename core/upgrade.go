@@ -245,6 +245,36 @@ const UpgradeFilterFeePayer = "filterfeepayer"
 // and it adds entries to the state root.
 const UpgradeAssetSupply = "assetsupply"
 
+// UpgradeCSV, once active, allows relative timelocks: an HTLC whose Delay is
+// non-zero, and a script that uses OP_CHECKSEQUENCEVERIFY.
+//
+// An absolute timeout is chosen when the contract is signed. A channel that
+// stays open past that height has already lost its delay: a force-close can
+// be refunded in the same block it confirms, and the counterparty has no
+// window in which to punish a revoked state. A relative delay starts when the
+// contract is funded, so the window is the same however long the channel
+// stayed open.
+//
+// The delay is measured from the account's CreditHeight, which is committed
+// in the state root from this height on. Height-activated because it both
+// loosens what a transaction may contain and adds a field to every account
+// funded afterwards; an existing chain replays unchanged below the flag day,
+// and a Delay of zero encodes exactly as an HTLC always did.
+const UpgradeCSV = "csv"
+
+// UpgradeIssueFixed, once active, allows an issuance to set AssetIssue.Fixed,
+// sealing the supply at birth. Until then a holder who wants a fixed supply
+// has to wait for a later seal, and the issuer can mint in between. The flag
+// is encoded only when set, so an existing issuance keeps its txid.
+const UpgradeIssueFixed = "issuefixed"
+
+// UpgradeConfidential, once active, allows stealth payments and confidential
+// amounts: a transaction may carry an ephemeral stealth key, and shield,
+// transfer and unshield operations that move value as Pedersen commitments.
+// Fees stay in public coin. Commitments are committed in the state root.
+// Encoded only when present, so an existing transaction keeps its txid.
+const UpgradeConfidential = "confidential"
+
 var (
 	upgradesMu sync.RWMutex
 	upgrades   = map[string]uint64{}
@@ -257,7 +287,8 @@ var (
 var knownUpgrades = []string{UpgradeDustLimit, UpgradeMultiOutput, UpgradeVault,
 	UpgradeFeeSponsor, UpgradeCheckedAddresses, UpgradeUniqueCoinbase, UpgradeAssetOps,
 	UpgradeFilterCommit, UpgradeHistoryRoot, UpgradeNonFungible, UpgradeNameService, UpgradeScript,
-	UpgradeByteBaseFee, UpgradeCanonicalWitness, UpgradeFilterFeePayer, UpgradeAssetSupply}
+	UpgradeByteBaseFee, UpgradeCanonicalWitness, UpgradeFilterFeePayer, UpgradeAssetSupply,
+	UpgradeCSV, UpgradeIssueFixed, UpgradeConfidential}
 
 // Upgrades lists the upgrade names this build understands.
 func Upgrades() []string { return append([]string(nil), knownUpgrades...) }

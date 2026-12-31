@@ -64,15 +64,12 @@ func TestDiskStateRecordLengthIsBounded(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("recordAt with a %d-byte length: %v, want an error mentioning %q", tc.n, err, tc.want)
 			}
-			// And the StateDB surface stops loudly rather than reading garbage.
-			func() {
-				defer func() {
-					if recover() == nil {
-						t.Fatal("Lookup on a corrupt record did not fail")
-					}
-				}()
-				s.Lookup("a")
-			}()
+			// And the StateDB surface records the failure rather than
+			// reading the account as empty.
+			s.Lookup("a")
+			if s.ReadError() == nil {
+				t.Fatal("Lookup on a corrupt record reported no read error")
+			}
 		})
 	}
 }

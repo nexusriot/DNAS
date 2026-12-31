@@ -163,7 +163,7 @@ Module `github.com/nexusriot/DNAS/core` — the ledger and consensus rules.
   so those are reproducible by any implementation (not tied to `encoding/json`).
 - `upgrade.go` — height-activated consensus upgrades: `SetUpgradeHeight` /
   `IsUpgradeActive(name, height)` gate a rule change to a coordinated flag-day.
-  Fourteen are defined (`knownUpgrades`), among them `UpgradeMultiOutput` (multi-recipient transfers),
+  Nineteen are defined (`knownUpgrades`), among them `UpgradeMultiOutput` (multi-recipient transfers),
   `UpgradeVault` (time-delayed vault spends), `UpgradeFeeSponsor` (a third party
   paying the fee), `UpgradeCheckedAddresses` (every address a transaction names
   must be well-formed and checksummed — the only thing that stops a client bug

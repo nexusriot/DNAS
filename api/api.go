@@ -977,6 +977,10 @@ func (s *Server) chain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) balance(w http.ResponseWriter, r *http.Request) {
 	addr := strings.TrimPrefix(r.URL.Path, "/balance/")
 	acc := s.node.Chain().Account(addr)
+	if err := s.node.Chain().StateReadError(); err != nil {
+		writeBodyErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, BalanceResponse{
 		Address: addr, Balance: acc.Balance, BalanceFmt: core.FormatAmount(acc.Balance),
 	})
@@ -985,6 +989,10 @@ func (s *Server) balance(w http.ResponseWriter, r *http.Request) {
 func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	addr := strings.TrimPrefix(r.URL.Path, "/account/")
 	acc := s.node.Chain().Account(addr)
+	if err := s.node.Chain().StateReadError(); err != nil {
+		writeBodyErr(w, err)
+		return
+	}
 	out := map[string]any{
 		"address": addr,
 		"balance": acc.Balance,
@@ -997,6 +1005,12 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(acc.Assets) > 0 {
 		out["assets"] = acc.Assets
+	}
+	if acc.CreditHeight != 0 {
+		out["credit_height"] = acc.CreditHeight
+	}
+	if len(acc.ConfCommit) > 0 {
+		out["conf_commit"] = acc.ConfCommit.String()
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1306,6 +1320,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if flush.ConsecutiveFailures > 0 {
 		reasons = append(reasons, fmt.Sprintf("disk-state flush failing (%d in a row): %s",
 			flush.ConsecutiveFailures, flush.LastError))
+	}
+	if err := s.node.Chain().StateReadError(); err != nil {
+		reasons = append(reasons, err.Error())
 	}
 	if tip.Index == 0 {
 		reasons = append(reasons, "chain is at genesis")

@@ -57,7 +57,8 @@ documents and some code comments cite them.)
 [8d13. Escrow](#8d13-escrow-a-2-of-3-with-names-on-the-members) ·
 [8e. Atomic swaps (HTLCs)](#8e-hash-time-locked-contracts-atomic-swaps) ·
 [8e2. Payment channels](#8e2-payment-channels-many-payments-one-transaction) ·
-[8e3. Bidirectional channels](#8e3-bidirectional-channels)
+[8e3. Bidirectional channels](#8e3-bidirectional-channels) ·
+[8z. Stealth, confidential amounts, FROST](#8z-stealth-addresses-confidential-amounts-and-frost)
 
 **Getting paid, and proving things**
 [8d14. Timestamping a file](#8d14-timestamping-a-file-on-the-chain-anchoring) ·
@@ -1340,6 +1341,7 @@ counterparty claim the mirror on another chain.
 ```sh
 dnas htlc new                                                 # mint a preimage + its hash
 dnas htlc address -hash H -recipient R -sender S -timeout T   # derive the contract address
+dnas htlc address -hash H -recipient R -sender S -delay 20    # relative refund (needs csv)
 # fund the address with a normal /send, then spend one branch:
 dnas htlc claim  -wallet alice.json -hash H -sender S    -timeout T -preimage P -to <addr>
 dnas htlc refund -wallet bob.json   -hash H -recipient R -timeout T            -to <addr>
@@ -1487,12 +1489,25 @@ unlocks after `-delay` blocks; `channel watch` claims it, and also sweeps a
 revoked close if the other party published one. The delay is an absolute
 height chosen when the state was signed, so a channel that stays open past
 that height must `channel pay -refresh` or a later force-close can be refunded
-immediately.
+immediately. `-relative` (needs the `csv` upgrade) measures the delay from the
+close's confirmation instead, so a long-lived channel does not have to refresh.
+
+A cooperative close pays both balances immediately, with no delay:
+
+```sh
+dnas channel settle -in alice-bi.json -key alice.json -o settle.json
+dnas channel settle -in bob-bi.json   -key bob.json   -accept settle.json
+```
+
+A watchtower holds pre-signed justice claims, not a spend key. Re-export after
+every settled update.
 
 ```sh
 dnas channel close  -in alice-bi.json -key alice.json
 dnas channel watch  -in alice-bi.json -key alice.json
 dnas channel watch  -in bob-bi.json   -key bob.json -once
+dnas channel tower-export -in bob-bi.json -key bob.json -o bob-tower.json
+dnas channel tower-watch  -in bob-tower.json
 ```
 
 ## 8f. Lock down the API
@@ -1603,6 +1618,30 @@ because this guide walks you through creating key files *by name* in the
 directory you cloned into, and a committed `nodekey.json` publishes the identity
 your peers know you by. If you ever add a JSON file to the root that *should* be
 tracked, add a `!name.json` exception rather than removing the rule.
+
+## 8z. Stealth addresses, confidential amounts, and FROST
+
+These need the matching upgrade scheduled (`-upgrades confidential:0` on a
+fresh regtest chain; `issuefixed:0` for a sealed issuance). They are learning
+features, not a privacy product.
+
+```sh
+# Publish a stealth meta-address, pay it, and let the holder find and spend it.
+dnas stealth new -o stealth.json
+dnas stealth pay -api localhost:8080 -key wallet.json -meta <dnass...> 1.5
+dnas stealth scan -api localhost:8080 -keys stealth.json
+dnas stealth spend -api localhost:8080 -keys stealth.json <to>
+
+# Move public coin into a commitment, pay confidentially, and bring it back.
+# The opening is kept in confidential.json — lose it and the balance cannot be spent.
+dnas confidential shield -api localhost:8080 -key wallet.json 2
+dnas confidential send -api localhost:8080 -key wallet.json -topub <recipient-pubkey-hex> <to> 1
+dnas confidential unshield -api localhost:8080 -key wallet.json
+
+# 2-of-3 FROST. The aggregate signature verifies as ordinary Ed25519.
+dnas frost keygen -threshold 2 -n 3 -o frost
+dnas frost sign -group frost/group.json -shares frost/share-1.json,frost/share-2.json -msg hello
+```
 
 To start clean, stop the node and delete `chain.db` (keep `wallet.json` to keep
 your address). Different networks are separated by `-network` (§8c2). Note: the block

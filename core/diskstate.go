@@ -72,6 +72,28 @@ type diskState struct {
 	base  *diskBase
 	dirty map[string]diskRec
 	live  int
+	// readErr is the first file read that failed. StateDB has no error
+	// return, so a failed read is recorded here and the consensus path
+	// refuses the block rather than treating a funded account as empty.
+	readErr error
+}
+
+// ReadError is the first account-file read that failed, or nil.
+func (s *diskState) ReadError() error { return s.readErr }
+
+func (s *diskState) noteReadErr(err error) {
+	if err != nil && s.readErr == nil {
+		s.readErr = err
+	}
+}
+
+// stateReadError reports a disk ledger that could not be read. Memory never
+// fails this way.
+func stateReadError(state StateDB) error {
+	if r, ok := state.(interface{ ReadError() error }); ok {
+		return r.ReadError()
+	}
+	return nil
 }
 
 // NewDiskState returns an empty ledger at path, replacing whatever file was
@@ -157,7 +179,7 @@ func (s *diskState) Lookup(addr string) (Account, bool) {
 	if s.base == nil || s.base.count == 0 {
 		return Account{}, false
 	}
-	acc, ok := s.base.mustFind(addr)
+	acc, ok := s.baseFind(addr)
 	return acc, ok
 }
 
@@ -192,7 +214,7 @@ func (s *diskState) Range(fn func(addr string, acc Account) bool) {
 	if err := s.merge(func(addr string, acc Account) bool {
 		return fn(addr, cloneAccount(acc))
 	}); err != nil {
-		panic(err)
+		s.noteReadErr(err)
 	}
 }
 
@@ -202,7 +224,7 @@ func (s *diskState) Snapshot() StateDB {
 		v.acc = cloneAccount(v.acc)
 		d[k] = v
 	}
-	return &diskState{path: s.path, base: s.base, dirty: d, live: s.live}
+	return &diskState{path: s.path, base: s.base, dirty: d, live: s.live, readErr: s.readErr}
 }
 
 // lookupExists reports whether addr is in the logical ledger. It does not copy.
@@ -216,7 +238,23 @@ func (s *diskState) lookupExists(addr string) (Account, bool) {
 	if s.base == nil {
 		return Account{}, false
 	}
-	return s.base.mustFind(addr)
+	return s.baseFind(addr)
+}
+
+func (s *diskState) baseFind(addr string) (Account, bool) {
+	if s.base == nil || s.base.count == 0 {
+		return Account{}, false
+	}
+	if s.base.f == nil {
+		s.noteReadErr(fmt.Errorf("account file read after the chain was closed"))
+		return Account{}, false
+	}
+	acc, ok, err := s.base.find(addr)
+	if err != nil {
+		s.noteReadErr(fmt.Errorf("account file read failed for %s: %w", addr, err))
+		return Account{}, false
+	}
+	return acc, ok
 }
 
 // merge walks the file and the overlay in address order. Tombstones suppress
@@ -409,29 +447,11 @@ func writeAccountRecord(w io.Writer, addr string, acc Account) (int, error) {
 }
 
 func (b *diskBase) has(addr string) bool {
-	_, ok := b.mustFind(addr)
-	return ok
-}
-
-// mustFind is find for the StateDB methods, which have no error to return.
-//
-// A read error used to come back as "no such account". That is the one answer
-// that is never safe: a funded account reads as empty, so a valid block fails
-// validation and the node splits from the network — or, worse, an existing
-// account is re-created at nonce 0, and every transaction it ever signed
-// becomes valid again. Like Range, a ledger that cannot be read stops loudly.
-func (b *diskBase) mustFind(addr string) (Account, bool) {
-	if b.count == 0 {
-		return Account{}, false
+	if b.count == 0 || b.f == nil {
+		return false
 	}
-	if b.f == nil {
-		panic("account file read after the chain was closed")
-	}
-	acc, ok, err := b.find(addr)
-	if err != nil {
-		panic(fmt.Errorf("account file read failed for %s: %w", addr, err))
-	}
-	return acc, ok
+	_, ok, err := b.find(addr)
+	return err == nil && ok
 }
 
 func (b *diskBase) find(addr string) (Account, bool, error) {
@@ -550,13 +570,15 @@ func (b *diskBase) checkSpan(off, n int64) error {
 // depends on that: it records the account as it was, and a shared map would
 // make the record follow the write.
 func cloneAccount(a Account) Account {
-	if a.Assets == nil {
-		return a
+	if a.Assets != nil {
+		m := make(map[string]uint64, len(a.Assets))
+		for k, v := range a.Assets {
+			m[k] = v
+		}
+		a.Assets = m
 	}
-	m := make(map[string]uint64, len(a.Assets))
-	for k, v := range a.Assets {
-		m[k] = v
+	if len(a.ConfCommit) > 0 {
+		a.ConfCommit = append(HexBytes(nil), a.ConfCommit...)
 	}
-	a.Assets = m
 	return a
 }

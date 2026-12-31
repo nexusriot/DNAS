@@ -37,6 +37,20 @@ type AccountSource interface {
 	SpendableBalance(addr string) uint64
 }
 
+// StateErrorSource is the optional extension a disk-backed chain implements
+// so the mempool can refuse work when the ledger cannot be read. Treating a
+// failed read as an empty account would admit a replay of every nonce.
+type StateErrorSource interface {
+	StateReadError() error
+}
+
+func (m *Mempool) stateReadable() error {
+	if src, ok := m.accounts.(StateErrorSource); ok {
+		return src.StateReadError()
+	}
+	return nil
+}
+
 // Mempool holds validated, not-yet-mined transactions keyed by hash. It is
 // bounded: once full, a new transaction is admitted only if it pays a strictly
 // higher fee than the cheapest one already queued, which it then evicts.
@@ -245,6 +259,9 @@ func txCoinCost(tx Transaction) uint64 {
 	if tx.IsIssue() || tx.IsAssetTransfer() {
 		return fee
 	}
+	if tx.Confidential != nil && tx.Confidential.Kind != ConfShield {
+		return fee
+	}
 	out, ok := tx.TotalOut()
 	if !ok {
 		return ^uint64(0) // overflowing: unaffordable by construction (CheckTxSanity rejects it)
@@ -266,6 +283,9 @@ func checkMoneyRange(tx Transaction) error {
 	}
 	if tx.IsIssue() || tx.IsAssetTransfer() || tx.IsAssetOp() || tx.IsNameOp() {
 		return nil // Amount is asset units (or unused), not coin
+	}
+	if tx.Confidential != nil && tx.Confidential.Kind == ConfTransfer {
+		return nil
 	}
 	out, ok := tx.TotalOut()
 	if !ok || out > MaxMoney || out+tx.Fee > MaxMoney {
@@ -450,6 +470,9 @@ func (m *Mempool) Add(tx Transaction) (bool, error) {
 	if err := CheckTxSanity(tx); err != nil {
 		return false, err
 	}
+	if err := m.stateReadable(); err != nil {
+		return false, err
+	}
 	if err := checkMoneyRange(tx); err != nil {
 		return false, err
 	}
@@ -607,7 +630,23 @@ func (m *Mempool) unmineableLocked(tx Transaction) bool {
 	if m.chainHeight == nil {
 		return false
 	}
-	return checkTxAtHeight(tx, m.chainHeight()+1) != nil
+	next := m.chainHeight() + 1
+	if checkTxAtHeight(tx, next) != nil {
+		return true
+	}
+	if m.accounts == nil {
+		return false
+	}
+	credit := m.accounts.Account(tx.From).CreditHeight
+	if checkHTLCRefund(tx, next, credit) != nil {
+		return true
+	}
+	if tx.IsScript() {
+		if seq, err := tx.ScriptSequence(); err == nil && checkScriptSequence(tx, next, credit, seq) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxMempoolLockAhead is how many blocks past the next one a transaction may
@@ -634,16 +673,37 @@ func (m *Mempool) minableSoon(tx Transaction) error {
 	next := m.chainHeight() + 1
 	first := checkTxAtHeight(tx, next)
 	if first == nil {
-		return nil
+		if m.accounts == nil {
+			return nil
+		}
+		credit := m.accounts.Account(tx.From).CreditHeight
+		if err := checkHTLCRefund(tx, next, credit); err != nil {
+			first = err
+		} else if tx.IsScript() {
+			if seq, err := tx.ScriptSequence(); err == nil {
+				if err := checkScriptSequence(tx, next, credit, seq); err != nil {
+					first = err
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
 	}
 	// Only the TIME-LOCK rules are bounded here: their opening height is chosen
 	// by whoever signed the transaction. An upgrade that is not active yet is an
 	// operator's schedule, not an attacker's, and queuing ahead of it is allowed.
-	if !waitingOnTimeLock(tx, next) {
+	if !waitingOnTimeLock(tx, next) && !m.waitingOnRelativeLock(tx, next) {
 		return nil
 	}
 	for h := next + 1; h <= next+MaxMempoolLockAhead; h++ {
-		if checkTxAtHeight(tx, h) == nil {
+		if checkTxAtHeight(tx, h) != nil {
+			continue
+		}
+		if m.accounts == nil || !m.waitingOnRelativeLock(tx, h) {
 			return nil
 		}
 	}
@@ -655,6 +715,24 @@ func (m *Mempool) minableSoon(tx Transaction) error {
 func waitingOnTimeLock(tx Transaction, h uint64) bool {
 	return tx.IsExpiredAt(h) || tx.IsLockedAt(h) || tx.HTLCRefundNotReady(h) ||
 		tx.VaultHotNotReady(h) || tx.ScriptNotReady(h)
+}
+
+// waitingOnRelativeLock reports whether a relative delay keeps tx out of the
+// block at height h. The funding height comes from confirmed state.
+func (m *Mempool) waitingOnRelativeLock(tx Transaction, h uint64) bool {
+	if m.accounts == nil {
+		return false
+	}
+	credit := m.accounts.Account(tx.From).CreditHeight
+	if checkHTLCRefund(tx, h, credit) != nil {
+		return true
+	}
+	if tx.IsScript() {
+		if seq, err := tx.ScriptSequence(); err == nil && checkScriptSequence(tx, h, credit, seq) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // txRate is a transaction's fee per byte, used only to rank and evict within the
@@ -1121,6 +1199,9 @@ func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map
 		if CheckTxSanity(tx) != nil || checkTxAtHeight(tx, mineHeight) != nil {
 			continue
 		}
+		if bc != nil && checkRelativeLocks(bc.state, tx, mineHeight) != nil {
+			continue
+		}
 		// A name operation is also checked against the name's CURRENT record.
 		// claimedNames below stops two operations on one name sharing a block,
 		// but says nothing about a name somebody already holds on the chain —
@@ -1216,6 +1297,14 @@ func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map
 		switch {
 		case tx.IsIssue():
 			return s.balance >= senderFee(tx)
+		case tx.IsConfidential():
+			if s.balance < txCoinCost(tx) {
+				return false
+			}
+			if tx.Confidential.Kind != ConfShield && len(bc.state.Get(tx.From).ConfCommit) != 32 {
+				return false
+			}
+			return true
 		case tx.IsAssetOp():
 			// A mint or a burn moves the ISSUER's own holding, so two of them in
 			// one block are not independent: applyAssetOp burns only what the
@@ -1325,6 +1414,13 @@ func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map
 			s.balance -= senderFee(pick)
 			cache[pick.From] = s
 			debitSponsor(pick)
+		case pick.IsConfidential():
+			s.balance -= txCoinCost(pick)
+			if pick.Confidential.Kind == ConfUnshield {
+				s.balance += pick.Amount
+			}
+			cache[pick.From] = s
+			debitSponsor(pick)
 		case pick.IsIssue():
 			s.balance -= senderFee(pick)
 			id := IssuedAssetID(pick.From, pick.Nonce, pick.Issue)
@@ -1333,7 +1429,7 @@ func (m *Mempool) selectLocked(bc *Blockchain, pool []Transaction, effective map
 			debitSponsor(pick)
 			if supplyActive {
 				supplies[id] = supplySim{tracked: true, rec: Account{
-					Owner: pick.From, Supply: pick.Issue.Supply, Fixed: pick.Issue.IsNonFungible()}}
+					Owner: pick.From, Supply: pick.Issue.Supply, Fixed: pick.Issue.IsNonFungible() || pick.Issue.Fixed}}
 			}
 		case pick.IsAssetOp():
 			// Mirrors applyAssetOp: the fee in coin, the amount on the issuer's

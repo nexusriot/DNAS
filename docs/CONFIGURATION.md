@@ -139,7 +139,7 @@ node behind a proxy needs the limit at the proxy.
 | Flag | Default | Meaning |
 |---|---|---|
 | `-checkpoints` | none | finality checkpoints as `height:hash` pairs; a reorg below one is refused |
-| `-upgrades` | none | consensus upgrade activations as `name:height` pairs. Known names: `dustlimit`, `multioutput`, `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`, `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`, `bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply` |
+| `-upgrades` | none | consensus upgrade activations as `name:height` pairs. Known names: `dustlimit`, `multioutput`, `vault`, `feesponsor`, `checkedaddresses`, `uniquecoinbase`, `assetops`, `filtercommit`, `historyroot`, `nonfungible`, `nameservice`, `script`, `bytebasefee`, `canonicalwitness`, `filterfeepayer`, `assetsupply`, `csv`, `issuefixed`, `confidential` |
 | `-deployments` | none | BIP9 miner votes as `name:bit:start:timeout:window:threshold` |
 | `-signalbits` | none | version bits this node's miner signals (for example `0,2`) |
 

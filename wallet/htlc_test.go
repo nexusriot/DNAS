@@ -51,6 +51,45 @@ func mustHTLC(t *testing.T, hash, rec, snd string, timeout uint64) string {
 	return a
 }
 
+func TestHTLCDelayAddress(t *testing.T) {
+	rec, _ := New()
+	snd, _ := New()
+	pre := sha256.Sum256([]byte("secret"))
+	hash := hex.EncodeToString(pre[:])
+
+	abs, err := HTLCAddress(hash, rec.PublicKeyHex(), snd.PublicKeyHex(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, err := HTLCAddressDelayRaw(mustDecode(t, hash), mustDecode(t, rec.PublicKeyHex()), mustDecode(t, snd.PublicKeyHex()), 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abs != zero {
+		t.Fatal("delay 0 changed an absolute htlc address")
+	}
+	rel, err := HTLCDelayAddress(hash, rec.PublicKeyHex(), snd.PublicKeyHex(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == abs {
+		t.Fatal("a relative delay reused the absolute address")
+	}
+	again, _ := HTLCDelayAddress(hash, rec.PublicKeyHex(), snd.PublicKeyHex(), 20)
+	if rel != again {
+		t.Fatal("relative address derivation is not deterministic")
+	}
+}
+
+func mustDecode(t *testing.T, h string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func TestHTLCAddressBadInputs(t *testing.T) {
 	rec, _ := New()
 	snd, _ := New()

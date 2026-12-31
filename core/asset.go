@@ -42,6 +42,11 @@ type AssetIssue struct {
 	// A non-empty Metadata makes the issuance NON-FUNGIBLE: supply is forced to
 	// 1 and no mint or burn may ever change it (see validateIssue).
 	Metadata HexBytes `json:"metadata,omitempty"`
+	// Fixed, when set, records the issuance as sealed: no mint may ever
+	// increase the supply. Encoded only when true (see codec.go), so an
+	// ordinary issuance keeps the txid it always had. Height-activated by
+	// UpgradeIssueFixed; a non-fungible issuance is already fixed without it.
+	Fixed bool `json:"fixed,omitempty"`
 }
 
 // IsNonFungible reports whether this issuance creates a unique token.

@@ -93,13 +93,14 @@ const (
 
 	opSha256 byte = 0x70
 
-	opCheckSig           byte = 0x80
-	opCheckSigVerify     byte = 0x81
-	opCheckMultiSig      byte = 0x82
-	opCheckHeightVerify  byte = 0x83
-	opCheckSenderVerify  byte = 0x84
-	opEqualVerify        byte = 0x85
-	opCheckMultiSigVerfy byte = 0x86
+	opCheckSig            byte = 0x80
+	opCheckSigVerify      byte = 0x81
+	opCheckMultiSig       byte = 0x82
+	opCheckHeightVerify   byte = 0x83
+	opCheckSenderVerify   byte = 0x84
+	opEqualVerify         byte = 0x85
+	opCheckMultiSigVerfy  byte = 0x86
+	opCheckSequenceVerify byte = 0x87
 
 	opIf    byte = 0x90
 	opElse  byte = 0x91
@@ -150,6 +151,10 @@ type scriptResult struct {
 	// minHeight is the greatest height any OP_CHECKHEIGHTVERIFY on the taken
 	// path required. The spend is valid only at or above it.
 	minHeight uint64
+	// minSeq is the greatest relative delay any OP_CHECKSEQUENCEVERIFY on the
+	// taken path required. The spend is valid only once the account has been
+	// funded for that many blocks.
+	minSeq uint64
 	// sigChecks is how many signature verifications ran, for the block budget.
 	sigChecks int
 }
@@ -235,7 +240,7 @@ func (t Transaction) evalScript() (scriptResult, error) {
 	if !truthy(vm.stack[0]) {
 		return res, errors.New("script evaluated to false")
 	}
-	res.minHeight, res.sigChecks = vm.minHeight, vm.sigChecks
+	res.minHeight, res.minSeq, res.sigChecks = vm.minHeight, vm.minSeq, vm.sigChecks
 	return res, nil
 }
 
@@ -246,6 +251,7 @@ type scriptVM struct {
 	ops       int
 	sigChecks int
 	minHeight uint64
+	minSeq    uint64
 }
 
 func (v *scriptVM) push(item []byte) error {
@@ -460,6 +466,8 @@ func (v *scriptVM) exec(op byte) error {
 		return v.checkMultiSig(op == opCheckMultiSigVerfy)
 	case opCheckHeightVerify:
 		return v.checkHeight()
+	case opCheckSequenceVerify:
+		return v.checkSequence()
 	case opCheckSenderVerify:
 		// Reserved: a spend condition naming the sender would need the
 		// transaction's recipient fields, which this VM deliberately does not
@@ -584,6 +592,38 @@ func (v *scriptVM) checkHeight() error {
 		v.minHeight = h
 	}
 	return nil
+}
+
+// checkSequence pops a relative delay and records it. Like checkHeight it
+// pushes nothing: the delay is a constraint on WHEN, not a value a branch
+// may inspect. The funding height it is measured from is chain state, applied
+// by checkScriptSequence where that state is known.
+func (v *scriptVM) checkSequence() error {
+	item, err := v.pop()
+	if err != nil {
+		return err
+	}
+	if len(item) > 8 {
+		return errors.New("sequence operand is too large")
+	}
+	n := uint64(smallInt(item))
+	if n > MaxCSVDelay {
+		return fmt.Errorf("sequence delay %d exceeds the maximum %d", n, MaxCSVDelay)
+	}
+	if n > v.minSeq {
+		v.minSeq = n
+	}
+	return nil
+}
+
+// ScriptSequence is the relative delay a script-authorized spend requires.
+// Zero means the script has no sequence constraint.
+func (t Transaction) ScriptSequence() (uint64, error) {
+	res, err := t.evalScript()
+	if err != nil {
+		return 0, err
+	}
+	return res.minSeq, nil
 }
 
 // smallInt reads a big-endian unsigned integer from a stack item. An empty

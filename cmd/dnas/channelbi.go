@@ -44,13 +44,17 @@ import (
 // otherwise they could publish the other party's old close, which pays them
 // immediately.
 //
-// The timeout is an absolute height chosen when the state is signed
+// The default timeout is an absolute height chosen when the state is signed
 // (tip + delay). A channel that stays open past that height must refresh, or
-// the delay on a later force-close has already expired. `channel watch` does
-// that, and also watches the chain for a close it must punish or claim.
+// the delay on a later force-close has already expired. `-relative` (UpgradeCSV)
+// measures the delay from the close's confirmation instead. `channel watch`
+// refreshes an absolute channel and watches the chain for a close it must
+// punish or claim. `channel settle` pays both balances immediately.
+// `channel tower-export` signs justice claims a watchtower can broadcast
+// without a spend key.
 //
-// No consensus change: HTLCs, 2-of-2 multisig and multi-output transfers
-// already exist. multioutput must be active, as for the unidirectional channel.
+// Absolute channels need no consensus change beyond multioutput. Relative
+// channels need the csv upgrade. multioutput must be active either way.
 
 const biChannelVersion = 2
 
@@ -77,6 +81,9 @@ type biChannel struct {
 	ContribB uint64 `json:"contrib_b"`
 	Fee      uint64 `json:"fee"`
 	Delay    uint64 `json:"delay"`
+	// Relative is set when the delayed HTLC uses UpgradeCSV: the refund opens
+	// Delay blocks after the close funds it, not at an absolute height.
+	Relative bool `json:"relative,omitempty"`
 
 	Seq     uint64 `json:"seq"`
 	BalA    uint64 `json:"bal_a"`
@@ -109,6 +116,7 @@ type revokedMeta struct {
 	Seq       uint64 `json:"seq"`
 	Timeout   uint64 `json:"timeout"`
 	TheirHash string `json:"their_hash"`
+	TheirBal  uint64 `json:"their_bal,omitempty"`
 }
 
 type biPending struct {
@@ -133,6 +141,7 @@ type biOffer struct {
 	Fee      uint64           `json:"fee"`
 	Delay    uint64           `json:"delay"`
 	Timeout  uint64           `json:"timeout"`
+	Relative bool             `json:"relative,omitempty"`
 	RevHashA string           `json:"rev_hash_a"`
 	Close    core.Transaction `json:"close"`
 }
@@ -255,6 +264,13 @@ func htlcAddrFor(ownerPub, penaltyPub, revHash string, timeout uint64) (string, 
 	return wallet.HTLCAddress(revHash, penaltyPub, ownerPub, timeout)
 }
 
+func (c *biChannel) lockAddr(ownerPub, penaltyPub, revHash string, timeout uint64) (string, error) {
+	if c.Relative {
+		return wallet.HTLCDelayAddress(revHash, penaltyPub, ownerPub, c.Delay)
+	}
+	return htlcAddrFor(ownerPub, penaltyPub, revHash, timeout)
+}
+
 func hashesOf(role, myHash, theirHash string) (hashA, hashB string) {
 	if role == roleA {
 		return myHash, theirHash
@@ -350,7 +366,7 @@ func (c *biChannel) buildClose(closer string, seq, balA, balB, timeout uint64, h
 		if revHash == "" {
 			return core.Transaction{}, errors.New("close is missing the closer's revocation hash")
 		}
-		addr, err := htlcAddrFor(c.pubOf(closer), c.pubOf(remote), revHash, timeout)
+		addr, err := c.lockAddr(c.pubOf(closer), c.pubOf(remote), revHash, timeout)
 		if err != nil {
 			return core.Transaction{}, err
 		}
@@ -432,7 +448,7 @@ func readBiChannel(path string) (*biChannel, error) {
 	return &c, nil
 }
 
-func newBiChannel(role string, mine *wallet.Wallet, theirPub string, contribA, contribB, fee, delay, timeout uint64) (*biChannel, error) {
+func newBiChannel(role string, mine *wallet.Wallet, theirPub string, contribA, contribB, fee, delay, timeout uint64, relative bool) (*biChannel, error) {
 	myPub := mine.PublicKeyHex()
 	if myPub == theirPub {
 		return nil, errors.New("both sides of a channel cannot be the same key")
@@ -442,6 +458,12 @@ func newBiChannel(role string, mine *wallet.Wallet, theirPub string, contribA, c
 	}
 	if delay == 0 {
 		return nil, errors.New("the delay must be at least 1 block")
+	}
+	if relative {
+		if delay > core.MaxCSVDelay {
+			return nil, fmt.Errorf("relative delay %d exceeds the maximum %d", delay, core.MaxCSVDelay)
+		}
+		timeout = 0
 	}
 	if contribA+contribB == 0 {
 		return nil, errors.New("the channel must lock a positive amount")
@@ -458,7 +480,7 @@ func newBiChannel(role string, mine *wallet.Wallet, theirPub string, contribA, c
 	}
 	c := &biChannel{
 		Role: role, Address: addr, PubKeys: keys,
-		ContribA: contribA, ContribB: contribB, Fee: fee, Delay: delay,
+		ContribA: contribA, ContribB: contribB, Fee: fee, Delay: delay, Relative: relative,
 		Seq: 0, BalA: contribA, BalB: contribB, Timeout: timeout,
 		TheirRevoked: map[string]string{},
 	}
@@ -505,6 +527,45 @@ func (c *biChannel) htlcOf(owner string, timeout uint64, hash string) (addr, own
 	} else {
 		ownerPub, penaltyPub = c.pubB(), c.pubA()
 	}
-	addr, err = htlcAddrFor(ownerPub, penaltyPub, hash, timeout)
+	addr, err = c.lockAddr(ownerPub, penaltyPub, hash, timeout)
 	return
+}
+
+// buildSettle is the cooperative close: both balances paid directly, no delay.
+// Refused while an update is pending, because the two sides may not yet agree
+// which state is current.
+func (c *biChannel) buildSettle() (core.Transaction, error) {
+	if c.Pending != nil {
+		return core.Transaction{}, errors.New("an update is in flight")
+	}
+	if c.BalA+c.BalB != c.ContribA+c.ContribB {
+		return core.Transaction{}, errors.New("balances do not equal the contributions")
+	}
+	keys := make([]core.HexBytes, len(c.PubKeys))
+	for i, k := range c.PubKeys {
+		keys[i] = core.MustHex(k)
+	}
+	tx := core.Transaction{
+		From:     c.Address,
+		Fee:      c.Fee,
+		Nonce:    channelNonce,
+		Multisig: &core.MultisigScript{Threshold: 2, PubKeys: keys},
+		Memo:     fmt.Sprintf("bi-settle %d", c.Seq),
+	}
+	var outs []core.Output
+	if c.BalA > 0 {
+		outs = append(outs, core.Output{To: c.PartyA, Amount: c.BalA})
+	}
+	if c.BalB > 0 {
+		outs = append(outs, core.Output{To: c.PartyB, Amount: c.BalB})
+	}
+	if len(outs) == 0 {
+		return core.Transaction{}, errors.New("settle pays nobody")
+	}
+	if len(outs) == 1 {
+		tx.To, tx.Amount = outs[0].To, outs[0].Amount
+	} else {
+		tx.Outputs = outs
+	}
+	return tx, nil
 }

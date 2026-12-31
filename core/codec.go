@@ -29,14 +29,18 @@ const txCodecVersion byte = 1
 // that fails validation is never applied, and a signature is only ever verified
 // against the one network whose id is in the preimage.
 const (
-	netIDTag    byte = 1 // network id, in the signed fields
-	feePayerTag byte = 2 // fee sponsor address, in the signed fields
-	feeAuthTag  byte = 3 // fee sponsor key + signature, in the authorization fields
-	vaultTag    byte = 4 // vault script, in the authorization fields
-	scriptTag   byte = 8 // script predicate + witness, in the authorization fields
-	assetOpTag  byte = 5 // asset management operation, in the signed fields
-	nftTag      byte = 6 // non-fungible issuance metadata, in the signed fields
-	nameTag     byte = 7 // name-service operation, in the signed fields
+	netIDTag        byte = 1  // network id, in the signed fields
+	feePayerTag     byte = 2  // fee sponsor address, in the signed fields
+	feeAuthTag      byte = 3  // fee sponsor key + signature, in the authorization fields
+	vaultTag        byte = 4  // vault script, in the authorization fields
+	scriptTag       byte = 8  // script predicate + witness, in the authorization fields
+	assetOpTag      byte = 5  // asset management operation, in the signed fields
+	nftTag          byte = 6  // non-fungible issuance metadata, in the signed fields
+	nameTag         byte = 7  // name-service operation, in the signed fields
+	htlcDelayTag    byte = 9  // relative HTLC delay, appended only when non-zero
+	issueFixedTag   byte = 10 // fixed-supply issuance, appended only when set
+	stealthTag      byte = 11 // stealth ephemeral public key, appended only when present
+	confidentialTag byte = 12 // confidential operation, appended only when present
 )
 
 // cbuf is a tiny append-only canonical-encoding buffer.
@@ -159,6 +163,24 @@ func (t Transaction) signedFields(c *cbuf) {
 		c.str(t.Name.Target)
 		c.u64(uint64(t.Name.Periods))
 	}
+	// A fixed-supply flag is appended only when set, so every issuance that
+	// predates it encodes, hashes and signs exactly as it always did.
+	if t.Issue != nil && t.Issue.Fixed {
+		c.byte(issueFixedTag)
+	}
+	if len(t.Stealth) > 0 {
+		c.byte(stealthTag)
+		c.hexstr(t.Stealth)
+	}
+	if t.Confidential != nil {
+		c.byte(confidentialTag)
+		c.str(t.Confidential.Kind)
+		c.hexstr(t.Confidential.Commit)
+		c.hexstr(t.Confidential.Change)
+		c.hexstr(t.Confidential.Proof)
+		c.hexstr(t.Confidential.Cipher)
+		c.hexstr(t.Confidential.ToPub)
+	}
 }
 
 // canonicalSigningBytes is the message a sender signs: the codec version plus the
@@ -193,6 +215,12 @@ func (t Transaction) canonicalBytes() []byte {
 		c.hexstr(t.HTLC.Recipient)
 		c.hexstr(t.HTLC.Sender)
 		c.u64(t.HTLC.Timeout)
+		// Appended only when set, so an HTLC that uses an absolute timeout
+		// hashes and sizes exactly as it always did.
+		if t.HTLC.Delay != 0 {
+			c.byte(htlcDelayTag)
+			c.u64(t.HTLC.Delay)
+		}
 	} else {
 		c.byte(0)
 	}

@@ -31,7 +31,7 @@ func runScript(args []string) {
 	if len(args) == 0 {
 		fmt.Println(`usage: dnas script <new | inspect | spend> [flags]
   new     -type TYPE [type flags]      build a predicate and print its address
-          types: pubkey, multisig, timelock, htlc, vault, hashlock
+          types: pubkey, multisig, timelock, sequence, htlc, vault, hashlock
   inspect -script HEX | -in FILE       disassemble a script and show its address
   spend   -in FILE -to ADDR -amount A [-key W.json] [-preimage S] [-branch N]
           spend from a script address, signing the witness locally
@@ -82,11 +82,12 @@ func scriptNew(args []string) {
 	// regtest address.
 	apiAddr := fs.String("api", "", "node HTTP API address, to take the network from (default: mainnet)")
 	network := fs.String("network", "", "name the network explicitly instead of asking a node")
-	kind := fs.String("type", "", "pubkey | multisig | timelock | htlc | vault | hashlock")
-	pub := fs.String("pubkey", "", "public key (pubkey, timelock)")
+	kind := fs.String("type", "", "pubkey | multisig | timelock | sequence | htlc | vault | hashlock")
+	pub := fs.String("pubkey", "", "public key (pubkey, timelock, sequence)")
 	pubs := fs.String("pubkeys", "", "comma-separated public keys (multisig)")
 	threshold := fs.Int("threshold", 0, "signatures required (multisig)")
 	height := fs.Uint64("height", 0, "absolute height constraint (timelock, htlc, vault)")
+	delay := fs.Uint64("delay", 0, "relative delay in blocks (sequence; csv upgrade)")
 	hashHex := fs.String("hash", "", "sha256 of the preimage (htlc, hashlock)")
 	secret := fs.String("secret", "", "hash this string instead of -hash (htlc, hashlock)")
 	recipient := fs.String("recipient", "", "recipient public key (htlc)")
@@ -125,6 +126,8 @@ func scriptNew(args []string) {
 		scriptHex, err = core.ScriptMultisig(*threshold, keys)
 	case "timelock":
 		scriptHex, err = core.ScriptTimeLock(*pub, *height)
+	case "sequence":
+		scriptHex, err = core.ScriptSequenceLock(*pub, *delay)
 	case "htlc":
 		scriptHex, err = core.ScriptHTLC(*hashHex, *recipient, *sender, *height)
 	case "vault":
@@ -132,7 +135,7 @@ func scriptNew(args []string) {
 	case "hashlock":
 		scriptHex, err = core.ScriptHashLock(*hashHex)
 	case "":
-		log.Fatal("script new: -type is required (pubkey | multisig | timelock | htlc | vault | hashlock)")
+		log.Fatal("script new: -type is required (pubkey | multisig | timelock | sequence | htlc | vault | hashlock)")
 	default:
 		log.Fatalf("unknown script type %q", *kind)
 	}

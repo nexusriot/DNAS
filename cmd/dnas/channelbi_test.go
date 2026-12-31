@@ -19,11 +19,11 @@ func biPair(t *testing.T) (a, b *wallet.Wallet, ac, bc *biChannel) {
 		timeout  = 100
 	)
 	var err error
-	ac, err = newBiChannel(roleA, a, b.PublicKeyHex(), contribA, contribB, fee, delay, timeout)
+	ac, err = newBiChannel(roleA, a, b.PublicKeyHex(), contribA, contribB, fee, delay, timeout, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bc, err = newBiChannel(roleB, b, a.PublicKeyHex(), contribA, contribB, fee, delay, timeout)
+	bc, err = newBiChannel(roleB, b, a.PublicKeyHex(), contribA, contribB, fee, delay, timeout, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,70 @@ func TestBiRefusesADustBalance(t *testing.T) {
 
 func TestBiRefusesASelfChannel(t *testing.T) {
 	w, _ := wallet.New()
-	if _, err := newBiChannel(roleA, w, w.PublicKeyHex(), core.Coin, core.Coin, 1, 10, 20); err == nil {
+	if _, err := newBiChannel(roleA, w, w.PublicKeyHex(), core.Coin, core.Coin, 1, 10, 20, false); err == nil {
 		t.Fatal("a channel with itself was allowed")
 	}
+}
+
+func TestBiRelativeClosesUseADelayAddress(t *testing.T) {
+	a, b := mustWallets(t)
+	ac, err := newBiChannel(roleA, a, b.PublicKeyHex(), 5*core.Coin, 5*core.Coin, core.Coin/1000, 20, 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, err := newBiChannel(roleB, b, a.PublicKeyHex(), 5*core.Coin, 5*core.Coin, core.Coin/1000, 20, 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac.TheirRevHash = bc.MyRevHash
+	bc.TheirRevHash = ac.MyRevHash
+	if ac.Timeout != 0 || !ac.Relative {
+		t.Fatal("a relative channel kept an absolute timeout")
+	}
+	abs, _, _, err := ac.htlcOf(ac.PartyA, 100, ac.MyRevHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := wallet.HTLCDelayAddress(ac.MyRevHash, ac.pubB(), ac.pubA(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abs != rel {
+		t.Fatalf("relative close HTLC %s, want delay address %s", abs, rel)
+	}
+	closeA, err := ac.currentClose()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(closeA.Outputs) != 2 || closeA.Outputs[1].To != rel {
+		t.Fatalf("relative close outputs %+v", closeA.Outputs)
+	}
+}
+
+func TestBiSettlePaysBothPartiesDirectly(t *testing.T) {
+	_, _, ac, _ := biPair(t)
+	tx, err := ac.buildSettle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.Outputs) != 2 {
+		t.Fatalf("settle outputs %+v", tx.Outputs)
+	}
+	if tx.Outputs[0].To != ac.PartyA || tx.Outputs[0].Amount != ac.BalA {
+		t.Fatalf("settle did not pay A: %+v", tx.Outputs[0])
+	}
+	if tx.Outputs[1].To != ac.PartyB || tx.Outputs[1].Amount != ac.BalB {
+		t.Fatalf("settle did not pay B: %+v", tx.Outputs[1])
+	}
+	ac.Pending = &biPending{Seq: 1}
+	if _, err := ac.buildSettle(); err == nil {
+		t.Fatal("settle was allowed while an update was pending")
+	}
+}
+
+func mustWallets(t *testing.T) (*wallet.Wallet, *wallet.Wallet) {
+	t.Helper()
+	a, _ := wallet.New()
+	b, _ := wallet.New()
+	return a, b
 }

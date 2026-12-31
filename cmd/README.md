@@ -25,7 +25,7 @@ dnas wallet mnemonic|restore|addresses   BIP39 backup + HD addresses
 dnas wallet new|mnemonic|restore -force  overwrite a key file holding a DIFFERENT key
 dnas wallet bech32 <addr>        convert an address between its two spellings
 dnas wallet multisig -threshold M -pubkeys a,b,c   M-of-N multisig address
-dnas htlc new|address|claim|refund [-asset ID]     hash-time-locked contracts (coin or a native asset)
+dnas htlc new|address|claim|refund [-asset ID]     hash-time-locked contracts (coin or a native asset; -delay is relative)
 dnas htlc swap -hash H -asset-owner A -coin-owner B ...   derive both legs of an asset-for-coin swap
 dnas vault address|spend                           time-delayed vault: cold key now, hot key from a height
 dnas spv [-api URL] sync|verify <txhash>|scan|balance|history <address>   light client (headers/proof/filters/state)
@@ -57,12 +57,16 @@ dnas invoice new|show|watch|pay                                            ask t
 dnas invoice new -seed FILE                                                a FRESH address per invoice (SLIP-0010)
 dnas invoice serve -dir D [-webhook URL]                                   watch every outstanding invoice, settle each once
 dnas assets [show ID] [-ticker T]                                          what assets exist, and who holds them
+dnas stealth new|pay|scan|spend                                            one-time stealth addresses
+dnas confidential shield|send|unshield|balance                             Pedersen confidential amounts
+dnas frost keygen|sign|address                                             FROST threshold Ed25519
 dnas script new|inspect|spend                                              spending conditions as scripts (core/script.go)
 dnas name resolve|list|register|renew|transfer|release                     names that resolve to addresses, with a proof
 dnas tx inspect|verify -in FILE | -hash HASH                               decode and check a transaction
 dnas tx export -address A [-o F] [-format csv|json]                        an address's history, for a spreadsheet or an accountant
 dnas channel open|countersign|arm|fund|pay|accept|close|refund|status       unidirectional payment channels (off-chain payments)
 dnas channel … -bidirectional                                              channels either party can pay, with revocation
+dnas channel settle|tower-export|tower-watch                               cooperative close and a keyless watchtower
 dnas wallet sign|verify                                                    prove control of an address, off-chain
 dnas wallet passphrase [-remove]                                           re-encrypt a key file under a new passphrase
 dnas backup save|list|restore|verify                                       encrypt the files a re-sync cannot replace
